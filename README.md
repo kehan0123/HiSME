@@ -45,6 +45,13 @@ export OPENAI_API_KEY=...
 export OPENAI_MODEL=gpt-4o-mini
 ```
 
+For Anthropic, use the same variables with a Claude model:
+
+```bash
+export ANTHROPIC_API_KEY=...
+export ANTHROPIC_MODEL=claude-sonnet-4-6
+```
+
 Optional runtime overrides:
 
 ```bash

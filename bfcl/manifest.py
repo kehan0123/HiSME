@@ -205,6 +205,8 @@ def load_or_build_curated_manifest(
             cache_dir=cache_dir,
             split_seed=split_seed,
             data_source=data_source,
+            n_train=expected_train if expected_train is not None else 50,
+            n_test=expected_test if expected_test is not None else 50,
         )
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))

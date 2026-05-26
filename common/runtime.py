@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from openai import AsyncOpenAI
@@ -43,8 +45,12 @@ class RuntimeConfig:
     @staticmethod
     def _settings_from_env() -> LLMSettings:
         base_url = os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL") or ""
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+        model = os.environ.get("OPENAI_MODEL") or os.environ.get("ANTHROPIC_MODEL") or "gpt-4o-mini"
+        is_anthropic = str(model).startswith("claude-") or "anthropic" in base_url.lower()
+        if is_anthropic:
+            api_key = os.environ.get("ANTHROPIC_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
+        else:
+            api_key = os.environ.get("OPENAI_API_KEY", "")
         max_tokens = int(os.environ.get("OPENAI_MAX_TOKENS", "4096") or "4096")
         temperature = float(os.environ.get("OPENAI_TEMPERATURE", "0.0") or "0.0")
         return LLMSettings(
@@ -53,7 +59,7 @@ class RuntimeConfig:
             api_key=api_key,
             max_tokens=max_tokens,
             temperature=temperature,
-            api_type=os.environ.get("OPENAI_API_TYPE", "openai"),
+            api_type=os.environ.get("OPENAI_API_TYPE", "anthropic" if is_anthropic else "openai"),
         )
 
 
@@ -76,6 +82,14 @@ class LLM:
             kwargs["base_url"] = self.settings.base_url
         self.client = AsyncOpenAI(**kwargs)
 
+    def _is_anthropic(self, model: Optional[str] = None) -> bool:
+        target = str(model or self.model or "")
+        return (
+            target.startswith("claude-")
+            or str(getattr(self.settings, "api_type", "") or "").lower() == "anthropic"
+            or "anthropic" in str(getattr(self.settings, "base_url", "") or "").lower()
+        )
+
     async def ask(
         self,
         *,
@@ -87,6 +101,13 @@ class LLM:
         force_json: bool = False,
         **_: Any,
     ) -> str:
+        if self._is_anthropic(new_model):
+            return await self._ask_anthropic_text(
+                messages=messages,
+                system_msgs=system_msgs,
+                model=new_model or self.model,
+                temperature=temperature,
+            )
         request: Dict[str, Any] = {
             "model": new_model or self.model,
             "messages": self._messages(messages, system_msgs),
@@ -122,6 +143,15 @@ class LLM:
         temperature: Optional[float] = None,
         **_: Any,
     ) -> Any:
+        if self._is_anthropic(new_model):
+            return await self._ask_anthropic_tool(
+                messages=messages,
+                system_msgs=system_msgs,
+                tools=tools,
+                timeout=timeout,
+                model=new_model or self.model,
+                temperature=temperature,
+            )
         request: Dict[str, Any] = {
             "model": new_model or self.model,
             "messages": self._messages(messages, system_msgs),
@@ -137,6 +167,156 @@ class LLM:
         self._record_usage(response)
         choice = response.choices[0] if getattr(response, "choices", None) else None
         return getattr(choice, "message", None)
+
+    async def _ask_anthropic_text(
+        self,
+        *,
+        messages: List[Dict[str, Any]],
+        system_msgs: Optional[List[Dict[str, Any]]],
+        model: str,
+        temperature: Optional[float],
+    ) -> str:
+        from anthropic import AsyncAnthropic
+
+        client = self._anthropic_client()
+        response = await client.messages.create(
+            model=model,
+            max_tokens=self.max_tokens,
+            temperature=self._temperature(temperature),
+            system=self._anthropic_system(system_msgs),
+            messages=self._anthropic_messages(messages),
+        )
+        self._record_anthropic_usage(response)
+        return "".join(
+            str(getattr(block, "text", "") or "")
+            for block in getattr(response, "content", []) or []
+            if getattr(block, "type", "") == "text"
+        )
+
+    async def _ask_anthropic_tool(
+        self,
+        *,
+        messages: List[Dict[str, Any]],
+        system_msgs: Optional[List[Dict[str, Any]]],
+        tools: Optional[List[Dict[str, Any]]],
+        timeout: Optional[float],
+        model: str,
+        temperature: Optional[float],
+    ) -> Any:
+        client = self._anthropic_client()
+        request: Dict[str, Any] = {
+            "model": model,
+            "max_tokens": self.max_tokens,
+            "temperature": self._temperature(temperature),
+            "system": self._anthropic_system(system_msgs),
+            "messages": self._anthropic_messages(messages),
+        }
+        if tools:
+            request["tools"] = [self._anthropic_tool_schema(tool) for tool in tools]
+        if timeout:
+            request["timeout"] = timeout
+        response = await client.messages.create(**request)
+        self._record_anthropic_usage(response)
+        text_parts: List[str] = []
+        tool_calls: List[Any] = []
+        for block in getattr(response, "content", []) or []:
+            btype = getattr(block, "type", "")
+            if btype == "text":
+                text_parts.append(str(getattr(block, "text", "") or ""))
+            elif btype == "tool_use":
+                tool_calls.append(
+                    SimpleNamespace(
+                        id=str(getattr(block, "id", "") or ""),
+                        function=SimpleNamespace(
+                            name=str(getattr(block, "name", "") or ""),
+                            arguments=json.dumps(getattr(block, "input", {}) or {}, ensure_ascii=False),
+                        ),
+                    )
+                )
+        return SimpleNamespace(content="".join(text_parts), tool_calls=tool_calls, model_extra={})
+
+    def _anthropic_client(self) -> Any:
+        from anthropic import AsyncAnthropic
+
+        kwargs: Dict[str, Any] = {"api_key": self.settings.api_key or os.environ.get("ANTHROPIC_API_KEY", "")}
+        if self.settings.base_url:
+            base_url = self.settings.base_url.rstrip("/")
+            if base_url.endswith("/v1"):
+                base_url = base_url[:-3]
+            kwargs["base_url"] = base_url
+        return AsyncAnthropic(**kwargs)
+
+    def _anthropic_system(self, system_msgs: Optional[List[Dict[str, Any]]]) -> str:
+        return "\n\n".join(str(item.get("content") or "") for item in system_msgs or [] if item.get("content"))
+
+    def _anthropic_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        converted: List[Dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            if role == "system":
+                continue
+            if role == "tool":
+                converted.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": msg.get("tool_call_id", ""),
+                                "content": str(msg.get("content", "")),
+                            }
+                        ],
+                    }
+                )
+                continue
+            if role not in {"user", "assistant"}:
+                role = "user"
+            content_blocks: List[Dict[str, Any]] = []
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                content_blocks.extend(raw_content)
+            elif raw_content:
+                content_blocks.append({"type": "text", "text": str(raw_content)})
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    parsed_args = {"arguments": str(raw_args)}
+                content_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tc.get("id", ""),
+                        "name": fn.get("name", ""),
+                        "input": parsed_args or {},
+                    }
+                )
+            if content_blocks:
+                converted.append({"role": role, "content": content_blocks})
+        return self._merge_anthropic_messages(converted)
+
+    def _merge_anthropic_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        merged: List[Dict[str, Any]] = []
+        for msg in messages:
+            if merged and merged[-1].get("role") == msg.get("role"):
+                merged[-1].setdefault("content", []).extend(msg.get("content", []))
+            else:
+                merged.append(msg)
+        return merged
+
+    def _anthropic_tool_schema(self, tool: Dict[str, Any]) -> Dict[str, Any]:
+        fn = tool.get("function", tool)
+        return {
+            "name": fn.get("name", ""),
+            "description": fn.get("description", ""),
+            "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
+        }
+
+    def _record_anthropic_usage(self, response: Any) -> None:
+        usage = getattr(response, "usage", None)
+        self.total_input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
+        self.total_completion_tokens += int(getattr(usage, "output_tokens", 0) or 0)
 
     def _messages(
         self,
@@ -203,4 +383,3 @@ def _hash_embedding(text: str, dims: int = 256) -> List[float]:
         vec[idx] += sign
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [v / norm for v in vec]
-
