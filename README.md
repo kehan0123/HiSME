@@ -1,12 +1,11 @@
 # HiSME
 
-This repository contains the HiSME experiment code for AIME, BFCL, and MineDojo.
+This repository contains the HiSME experiment code for BFCL and MineDojo.
 
 ## Layout
 
 ```text
 common/   # shared config and runtime helpers
-aime/     # AIME 2024 -> 2025 experiment
 bfcl/     # BFCL experiment
 ```
 
@@ -57,7 +56,6 @@ export OPENAI_BASE_URL=http://127.0.0.1:4000/v1
 export OPENAI_MAX_TOKENS=4096
 export TE_RESULTS_DIR=/path/to/results
 export TE_PROJECT_ROOT=/path/to/this/repo
-export TE_GRADING_DIR=/path/to/grading   # optional AIME grader override
 ```
 
 If `TE_RESULTS_DIR` is not set, runs write to `results/`. Downloaded BFCL data
@@ -67,25 +65,9 @@ and generated manifests are written under `data/`.
 
 ```bash
 python -m bfcl --help
-python -m aime.run --help
 python -m minedojo_code.run.train --help
-python -c "import aime.run; import bfcl.experiment; import bfcl.manifest; import bfcl.segment_index"
+python -c "import bfcl.experiment; import bfcl.manifest; import bfcl.segment_index"
 ```
-
-## Run AIME
-
-```bash
-python -m aime.run --n_train 5 --n_test 5 --tag smoke
-```
-
-Full AIME setting:
-
-```bash
-python -m aime.run --n_train 30 --n_test 30 --tag aime30
-```
-
-The AIME loader uses HuggingFace datasets `AI-MO/aimo-validation-aime` for
-training and `yentinglin/aime_2025` for testing.
 
 ## Official BFCL Bundle
 

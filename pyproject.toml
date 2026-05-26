@@ -22,4 +22,4 @@ pgvector = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["aime*", "bfcl*", "common*", "minedojo_code*"]
+include = ["bfcl*", "common*", "minedojo_code*"]
