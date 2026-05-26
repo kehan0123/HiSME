@@ -1,15 +1,13 @@
 # HiSME
 
-This repository contains the HiSME code used for the AIME experiment and the
-BFCL related-task experiment. It excludes paper drafts, historical result dumps,
-UI code, caches, notebooks, and unrelated benchmark experiments.
+This repository contains the HiSME experiment code for AIME and BFCL.
 
 ## Layout
 
 ```text
 common/   # shared config and runtime helpers
 aime/     # AIME 2024 -> 2025 experiment
-bfcl/     # BFCL related-task experiment
+bfcl/     # BFCL experiment
 ```
 
 The primary command is:

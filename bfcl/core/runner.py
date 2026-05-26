@@ -1,4 +1,4 @@
-"""Internal baseline/evolve helpers reused by the BFCL related-task experiment."""
+"""Internal baseline/evolve helpers reused by the BFCL experiment."""
 from __future__ import annotations
 
 import argparse

@@ -1,6 +1,6 @@
-# BFCL Related-Task Experiment
+# BFCL Experiment
 
-This package contains the BFCL related-task experiment used by HiSME.
+This package contains the BFCL experiment used by HiSME.
 
 Run with:
 

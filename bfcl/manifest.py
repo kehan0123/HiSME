@@ -1,4 +1,4 @@
-"""BFCL related-task manifest construction and validation."""
+"""BFCL manifest construction and validation."""
 from __future__ import annotations
 
 import copy
@@ -137,7 +137,7 @@ def build_curated_related_task_manifest(
             "type": "deterministic_relatedness_ranking",
             "description": (
                 "Rank BFCL tasks by repeated tool-family / lookup-action / multi-turn workflow signals, "
-                "then freeze the requested top related-task pool."
+                "then freeze the requested top BFCL task pool."
             ),
             "criteria": [
                 "shared tool families",

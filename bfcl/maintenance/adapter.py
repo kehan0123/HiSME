@@ -1412,7 +1412,7 @@ def _segment_embedding_map(segments: List[TraceSegment]) -> Dict[str, List[float
 
     This helper intentionally does not fail hard by default because older smoke
     experiments and offline tests should remain runnable. The higher-level
-    related-task experiment driver can enforce strictness if desired.
+    BFCL experiment driver can enforce strictness if desired.
     """
 
     try:

@@ -1,4 +1,4 @@
-"""Segment vector index for BFCL related-task overlap/refactor experiments."""
+"""Segment vector index for BFCL overlap/refactor experiments."""
 from __future__ import annotations
 
 import copy

@@ -1,4 +1,4 @@
-"""Run the HiSME BFCL related-task experiment with ``python -m bfcl``."""
+"""Run the HiSME BFCL experiment with ``python -m bfcl``."""
 
 from bfcl.experiment import main
 

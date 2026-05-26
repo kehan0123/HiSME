@@ -1,10 +1,10 @@
-"""Canonical BFCL 50-task multi-round related-task experiment driver.
+"""Canonical BFCL 50-task multi-round experiment driver.
 
 This module adds a paper-oriented experiment layer on top of the existing
 BFCL runner and maintenance pipeline. It preserves the underlying BFCL
 executor/adapter, but standardizes:
 
-- a deterministic curated related-task 50/50 manifest,
+- a deterministic curated BFCL 50/50 manifest,
 - multi-round train rollout with per-task online extraction,
 - segment embedding / vector index bookkeeping,
 - round snapshots + held-out baseline/evolve comparison artifacts,
@@ -5635,7 +5635,7 @@ async def _run_related_baseline(
 
 
 async def main_async() -> None:
-    parser = argparse.ArgumentParser(description="Run the BFCL related-task overlap-refactor experiment")
+    parser = argparse.ArgumentParser(description="Run the BFCL overlap-refactor experiment")
     parser.add_argument("--mode", choices=["build-manifest", "validate-manifest", "validate-config", "baseline", "evolve", "analyze"], required=True)
     parser.add_argument("--manifest", type=Path, default=PROJECT_ROOT / "data" / "manifests" / "bfcl_case_lists" / "curated_related_manifest_50_50.json")
     parser.add_argument("--expected-train-size", type=int, default=50)
