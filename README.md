@@ -154,8 +154,9 @@ split, then evaluates the maintained skill store on the held-out test split.
 
 ## Run MineDojo
 
-MineDojo requires the external MineDojo/Minecraft runtime in addition to this
-package.
+MineDojo requires an external MineDojo/Minecraft runtime in addition to this
+package. The experiments use a modified MineDojo package; it is not bundled in
+this repository and will be provided separately.
 
 Start one environment server:
 
