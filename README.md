@@ -8,11 +8,6 @@ This repository contains the HiSME experiment code for AIME, BFCL, and MineDojo.
 common/   # shared config and runtime helpers
 aime/     # AIME 2024 -> 2025 experiment
 bfcl/     # BFCL experiment
-minedojo_code/
-  server/          # MineDojo HTTP environment server
-  client/          # CodeAct client and LLM adapters
-  skill_evolving/  # HiSME skill extraction, retrieval, and maintenance
-  run/             # train/eval task lists and runners
 ```
 
 The primary command is:
@@ -173,7 +168,7 @@ Run one client rollout:
 
 ```bash
 export OPENAI_API_KEY=...
-export OPENAI_MODEL=claude-sonnet-4-5
+export OPENAI_MODEL=claude-sonnet-4-6
 python minedojo_code/client/dynamic_client.py \
   --task-id harvest_1_planks_plains \
   --max-rounds 25 \
