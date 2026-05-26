@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = [
   "anthropic>=0.34.0",
   "datasets>=2.19.0",
+  "numpy>=1.24.0",
   "openai>=1.30.0",
 ]
 
@@ -21,4 +22,4 @@ pgvector = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["aime*", "bfcl*", "common*"]
+include = ["aime*", "bfcl*", "common*", "minedojo_code*"]

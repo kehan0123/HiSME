@@ -1,6 +1,6 @@
 # HiSME
 
-This repository contains the HiSME experiment code for AIME and BFCL.
+This repository contains the HiSME experiment code for AIME, BFCL, and MineDojo.
 
 ## Layout
 
@@ -8,6 +8,11 @@ This repository contains the HiSME experiment code for AIME and BFCL.
 common/   # shared config and runtime helpers
 aime/     # AIME 2024 -> 2025 experiment
 bfcl/     # BFCL experiment
+minedojo_code/
+  server/          # MineDojo HTTP environment server
+  client/          # CodeAct client and LLM adapters
+  skill_evolving/  # HiSME skill extraction, retrieval, and maintenance
+  run/             # train/eval task lists and runners
 ```
 
 The primary command is:
@@ -68,6 +73,7 @@ and generated manifests are written under `data/`.
 ```bash
 python -m bfcl --help
 python -m aime.run --help
+python -m minedojo_code.run.run_evolve --help
 python -c "import aime.run; import bfcl.experiment; import bfcl.manifest; import bfcl.segment_index"
 ```
 
@@ -148,9 +154,62 @@ python -m bfcl \
   --tag hisme_related50_50
 ```
 
-The evolve run performs online skill extraction and maintenance on the related
-train split, then evaluates the maintained skill store on the held-out related
-test split.
+The evolve run performs online skill extraction and maintenance on the train
+split, then evaluates the maintained skill store on the held-out test split.
+
+## Run MineDojo
+
+MineDojo requires the external MineDojo/Minecraft runtime in addition to this
+package.
+
+Start one environment server:
+
+```bash
+cd minedojo_code/server
+./serve_env.sh
+```
+
+Run one client rollout:
+
+```bash
+cd minedojo_code/run
+export OPENAI_API_KEY=...
+export OPENAI_MODEL=claude-sonnet-4-5
+./run.sh --task-id harvest_1_planks_plains --rounds 25 --api-url http://127.0.0.1:10000
+```
+
+Run the HiSME MineDojo training loop:
+
+```bash
+python -m minedojo_code.run.run_evolve_parallel_train_v2_dep \
+  --category all \
+  --task-set v3 \
+  --epochs 1 \
+  --rounds 100 \
+  --wall-time 60 \
+  --workers 1 \
+  --keys "$OPENAI_API_KEY" \
+  --api-url http://127.0.0.1:10000 \
+  --experiment hisme_minedojo_train \
+  --store-path minedojo_code/run/skills_store.json \
+  --fresh \
+  --spawn-stagger-s 0
+```
+
+Evaluate with a frozen skill store:
+
+```bash
+python -m minedojo_code.run.run_test_eval \
+  --mode evolve \
+  --category all \
+  --rounds 50 \
+  --wall-time 45 \
+  --workers 1 \
+  --keys "$OPENAI_API_KEY" \
+  --api-url http://127.0.0.1:10000 \
+  --store-path minedojo_code/run/skills_store.json \
+  --experiment hisme_minedojo_eval
+```
 
 ## Analyze Results
 
