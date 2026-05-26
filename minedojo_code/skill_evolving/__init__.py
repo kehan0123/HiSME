@@ -2,7 +2,7 @@
 
 Implements the MineDojo skill evolution pipeline:
 
-  * Algo 1 main loop (orchestrated by ``run_evolve.py`` outside the package)
+  * Algo 1 main loop (orchestrated by ``train.py`` outside the package)
   * Algo 2 ExecuteWithRetrievedSkills — see ``dynamic_client.py``
   * Algo 3 AssignCredit + BuildFocusedBundleCases
         - :mod:`skill_evolving.credit_assigner`

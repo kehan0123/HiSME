@@ -25,7 +25,7 @@ BENCHMARK_REGISTRY: Dict[str, BenchmarkMetadata] = {
         ),
         engineering_cost="low",
         runnable_stage="implemented_adapter",
-        notes="Aligned with SkillX-style 50 train / 150 test experiments.",
+        notes="Aligned with 50 train / 150 test BFCL experiments.",
     ),
 }
 

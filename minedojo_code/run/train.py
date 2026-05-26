@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""run_evolve.py — multi-epoch evolve loop over the curated MineDojo task set.
+"""train.py — HiSME MineDojo training loop.
 
 Schedule per task:
   1. retrieve relevant skills (TF-IDF over the local SkillStore)        # via .env path
-  2. run.sh in a subprocess (one full CodeAct rollout, writes a trace)  # unchanged
+  2. run the CodeAct client in a subprocess
   3. read the latest trace, extract skills *in-process* into the same
      SkillStore so the next task can see them immediately
   4. test_stale_skills() to roll back any broken upgrades                # cheap, no env
@@ -15,13 +15,8 @@ Resume:
   continue without redoing finished work).
 
 Usage:
-    # 50 harvest, 1 epoch, default model
-    python3 run_evolve.py --category harvest --curated-terrain
-    # 50 techtree, 2 epochs, custom model + name
-    python3 run_evolve.py --category techtree --curated-terrain --epochs 2 \\
-        --experiment evolve_techtree_2ep --model claude-sonnet-4-6
-    # dry-run (print the schedule, do not call run.sh)
-    python3 run_evolve.py --category harvest --curated-terrain --dry-run
+    python -m minedojo_code.run.train --category all --epochs 1
+    python -m minedojo_code.run.train --category harvest --limit 1 --dry-run
 
 Outputs:
     results/<experiment>.json   — full RoundMetrics list + summary
@@ -223,11 +218,10 @@ class RoundMetrics:
 # ── Task loading ─────────────────────────────────────────────────────────────
 
 
-def load_tasks(category: str, curated_terrain: bool) -> List[Dict[str, Any]]:
-    if curated_terrain:
-        from minedojo_code.run.programmatic_tasks_curated_terrain import CATEGORIES
-    else:
-        from minedojo_code.run.programmatic_tasks import CATEGORIES
+def load_tasks(category: str, *, split: str = "train") -> List[Dict[str, Any]]:
+    from minedojo_code.run.tasks import TRAIN_CATEGORIES, TEST_CATEGORIES
+
+    CATEGORIES = TEST_CATEGORIES if split == "test" else TRAIN_CATEGORIES
     if category not in CATEGORIES:
         print(f"unknown category: {category}. available: {list(CATEGORIES)}")
         sys.exit(1)
@@ -269,7 +263,7 @@ def run_one_task(
     store_path_override: Optional[Path] = None,
     api_key_override: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Spawn run.sh — with retry on transient errors, circuit-breaker pause,
+    """Spawn the CodeAct client with retry/circuit-breaker handling,
     and a per-case dir so trace lookups don't pick up stale files.
 
     If ``store_path_override`` is given, the subprocess sees that path via
@@ -324,11 +318,12 @@ def run_one_task(
         print(f"\n{'='*70}\n[evolve] {attempt_tag}\n{'='*70}", flush=True)
 
         cmd = [
-            "bash", "run.sh",
+            sys.executable,
+            str(PACKAGE_ROOT / "client" / "dynamic_client.py"),
             "--task-id", task_id,
             "--task", prompt,
-            "--rounds", str(rounds),
-            "--wall-time", str(wall_time_s),
+            "--max-rounds", str(rounds),
+            "--max-wall-time-s", str(wall_time_s),
         ]
         if api_url:
             cmd.extend(["--api-url", api_url])
@@ -338,6 +333,24 @@ def run_one_task(
             cmd.extend(["--trace-dir", str(trace_dir), "--log-dir", str(log_dir)])
 
         env = dict(os.environ)
+        pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            str(PROJECT_ROOT) if not pythonpath
+            else str(PROJECT_ROOT) + os.pathsep + pythonpath
+        )
+        env.setdefault("OPENAI_MODEL", "claude-sonnet-4-5")
+        env.setdefault("OPENAI_TEMPERATURE", "0")
+        env.setdefault("OPENAI_TIMEOUT", "240")
+        env.setdefault("OPENAI_MAX_RETRIES", "5")
+        env.setdefault("OPENAI_RETRY_INITIAL_DELAY", "2.0")
+        env.setdefault("OPENAI_RETRY_MAX_DELAY", "30.0")
+        env.setdefault("OPENAI_STREAM", "0")
+        env.setdefault("MINEDOJO_API_URL", "http://127.0.0.1:10000")
+        env.setdefault("MINEDOJO_API_WAIT_TIMEOUT", "420")
+        env.setdefault("MINEDOJO_API_HTTP_TIMEOUT", "90")
+        env.setdefault("SKILL_LOCAL_STORE_JSON", str(ROOT / "skills_store.json"))
+        env.setdefault("SKILL_EVOLVING_ROOT", str(PACKAGE_ROOT))
+        env.setdefault("SKILL_RETRIEVAL_TOP_K", "5")
         if model:
             env["OPENAI_MODEL"] = model
         if api_url:
@@ -349,8 +362,7 @@ def run_one_task(
             # sk-ant- and want the native API + a real model name; the
             # gateway model alias "claude-sonnet-4-6-thinking" doesn't
             # exist on Anthropic native, so we override OPENAI_MODEL too.
-            # OPENAI_API_BASE is left intact (AnthropicClient ignores it,
-            # and run.sh requires it to be set non-empty).
+            # OPENAI_API_BASE is left intact; AnthropicClient ignores it.
             env["OPENAI_API_KEY"] = api_key_override
             if api_key_override.startswith("sk-ant-"):
                 env["OPENAI_MODEL"] = os.environ.get(
@@ -578,10 +590,10 @@ def already_done_keys(summary: Optional[Dict[str, Any]], *, retry_failed: bool =
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 
-def run_evolve(args: argparse.Namespace) -> int:
+def run_train(args: argparse.Namespace) -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    tasks = load_tasks(args.category, args.curated_terrain)
+    tasks = load_tasks(args.category, split="train")
     if args.filter:
         tasks = [t for t in tasks if args.filter in t["task_id"]]
     if args.start > 0:
@@ -592,11 +604,10 @@ def run_evolve(args: argparse.Namespace) -> int:
         print("[evolve] no tasks selected, abort")
         return 1
 
-    experiment_name = args.experiment or (
-        f"evolve_{'terrain_' if args.curated_terrain else ''}"
-        f"{args.category}_{args.epochs}ep"
-    )
+    experiment_name = args.experiment or f"hisme_minedojo_{args.category}_{args.epochs}ep"
     summary_path = RESULTS_DIR / f"{experiment_name}.json"
+    if getattr(args, "store_path", ""):
+        os.environ["SKILL_LOCAL_STORE_JSON"] = args.store_path
     store_path = Path(os.environ.get("SKILL_LOCAL_STORE_JSON", str(ROOT / "skills_store.json"))).resolve()
 
     # Per-experiment cases dir under results/ — keeps each task's trace +
@@ -746,7 +757,7 @@ def run_evolve(args: argparse.Namespace) -> int:
     summary: Dict[str, Any] = prev_summary or {
         "experiment_name": experiment_name,
         "category": args.category,
-        "curated_terrain": bool(args.curated_terrain),
+        "task_split": "train",
         "epochs": args.epochs,
         "n_tasks": len(tasks),
         "rounds": [],
@@ -1412,7 +1423,7 @@ def run_held_out_eval(
     After training/evolve completes:
       1. freeze the current store to a snapshot file
       2. iterate the held-out task set
-      3. for each task, run.sh once with the FROZEN store as
+      3. for each task, run the CodeAct client once with the frozen store as
          SKILL_LOCAL_STORE_JSON — verify-style behavior, no learn pass,
          no extraction, no credit assignment, no micro/macro maintenance,
          no reuse-counter increments
@@ -1422,7 +1433,7 @@ def run_held_out_eval(
     pinning the subprocess to a frozen file (a) makes the test reproducible
     if you re-run later, and (b) documents exactly which skills were used.
     """
-    test_tasks = load_tasks(args.test_category, args.curated_terrain)
+    test_tasks = load_tasks(args.test_category, split="test")
     if args.test_filter:
         test_tasks = [t for t in test_tasks if args.test_filter in t["task_id"]]
     if args.test_limit > 0:
@@ -1536,10 +1547,8 @@ def run_held_out_eval(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Multi-epoch evolve loop")
-    p.add_argument("--category", required=True, help="harvest | techtree | combat | survival")
-    p.add_argument("--curated-terrain", action="store_true",
-                   help="use programmatic_tasks_curated_terrain (50 harvest+50 techtree, no combat)")
+    p = argparse.ArgumentParser(description="HiSME MineDojo training loop")
+    p.add_argument("--category", default="all", help="all | harvest | techtree")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--shuffle", action="store_true",
                    help="shuffle task order each epoch (default: keep curated tier-ordered "
@@ -1552,7 +1561,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--filter", default="")
     p.add_argument("--model", default="")
-    p.add_argument("--experiment", default="", help="output name (default: evolve_<category>_<epochs>ep)")
+    p.add_argument("--experiment", default="", help="output name")
+    p.add_argument("--store-path", default="",
+                   help="Path to the JSON skill store (default: minedojo_code/run/skills_store.json)")
     p.add_argument("--segment-size", type=int, default=3)
     p.add_argument("--max-segments", type=int, default=6)
     p.add_argument("--dry-run", action="store_true")
@@ -1588,8 +1599,8 @@ def parse_args() -> argparse.Namespace:
                    help="paper §3.1.9: after evolve, run a held-out task set in "
                         "eval-only mode (no extract / credit / micro / macro / "
                         "counter updates). The store is frozen to a snapshot file "
-                        "before the test loop starts. Pass a category name from "
-                        "the same task source (curated-terrain or programmatic).")
+                        "before the test loop starts. Pass a category name "
+                        "from the test split.")
     p.add_argument("--test-filter", default="",
                    help="substring filter on test task_id (default: all)")
     p.add_argument("--test-limit", type=int, default=0,
@@ -1600,4 +1611,4 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_evolve(parse_args()))
+    raise SystemExit(run_train(parse_args()))

@@ -8,7 +8,7 @@ Compared with v1 the extractor now:
   - Splits long traces into ≤3 round segments and asks the LLM per-segment
     so we don't blow past context on 200-round runs.
   - Exposes `extract_skills_into_store(trace, store, ...)` for in-process
-    use by run_evolve.py — no subprocess re-load needed.
+    use by train.py — no subprocess re-load needed.
   - Builds a workflow record per trace and stores it on the SkillStore.
   - CLI is unchanged for backward compatibility:
         python3 extract_skills.py --trace agent_traces/<file>.json
@@ -454,7 +454,7 @@ def extract_skills_into_store(
     extractor_feedback_rules: Any = None,
     **kwargs,
 ) -> Tuple[List[Skill], Optional[WorkflowRecord]]:
-    """In-process helper used by run_evolve.py.
+    """In-process helper used by train.py.
 
     Runs `extract_from_trace`, then commits each extracted Skill into *store*
     and appends the workflow record. Returns whatever was extracted so the

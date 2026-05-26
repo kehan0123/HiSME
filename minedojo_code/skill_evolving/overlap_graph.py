@@ -52,7 +52,7 @@ Edge type keys:
 Usage:
 
     G = OverlapGraph()
-    # in run_evolve.py main loop (paper Algo 1):
+    # in train.py main loop (paper Algo 1):
     G.incremental_update(
         trace_segments=segments_i,        # list[SegmentNode | dict]
         active_skills=store.active_skills(),
@@ -222,7 +222,7 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
 
 class OverlapGraph:
     """In-memory heterogeneous graph G. Not threadsafe; called from the
-    serial run_evolve main loop only."""
+    serial train main loop only."""
 
     def __init__(self) -> None:
         self.nodes: Dict[str, GraphNode] = {}
@@ -535,7 +535,7 @@ class OverlapGraph:
 class SegmentNode:
     """A trace segment surfaced for G. paper Algo 1 line 181 / §3.1.2.
 
-    Built by run_evolve from a successful learn trace's productive rounds —
+    Built by train from a successful learn trace's productive rounds —
     typically each "productive segment" the extractor processed becomes one
     SegmentNode here, so we can directly tie skills back to the segments
     that motivated them.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""run_test_eval.py — evaluate noskill or HiSME retrieval on test tasks.
+"""test.py — evaluate MineDojo tasks with or without a frozen HiSME store.
 
 Modes:
   --mode noskill   : DYNAMIC_NO_SKILLS=1, no skill retrieval
@@ -12,14 +12,14 @@ The only difference is what the subprocess sees as its retriever.
 Uses --keys to split workers across multiple API keys.
 
 USAGE (noskill test):
-  python3 run_test_eval.py --mode noskill --category all \\
+  python -m minedojo_code.run.test --mode noskill --category all \\
       --rounds 50 --wall-time 45 --workers 15 \\
       --keys "KEY_A,KEY_B" \\
       --api-urls "http://127.0.0.1:10003,...,http://127.0.0.1:10007" \\
       --experiment noskill_test_v1
 
-USAGE (evolve test with frozen library):
-  python3 run_test_eval.py --mode evolve --category all \\
+USAGE (HiSME test with frozen skill store):
+  python -m minedojo_code.run.test --mode evolve --category all \\
       --rounds 50 --wall-time 45 --workers 15 \\
       --keys "KEY_A,KEY_B" \\
       --api-urls "http://127.0.0.1:10003,...,http://127.0.0.1:10007" \\
@@ -48,7 +48,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(ROOT))
 
-from minedojo_code.run.run_evolve import (  # noqa: E402
+from minedojo_code.run.train import (  # noqa: E402
     CircuitBreaker,
     load_existing_summary,
     run_one_task,
@@ -117,10 +117,11 @@ class TestRoundMetrics:
 # ── main ───────────────────────────────────────────────────────────────────
 
 
-def run_test_eval(args: argparse.Namespace) -> int:
+def run_test(args: argparse.Namespace) -> int:
     # ── task list ──────────────────────────────────────────────────────────
-    from minedojo_code.run.programmatic_tasks_test_v2 import CATEGORIES as TEST_CATS
-    tasks = list(TEST_CATS.get(args.category, TEST_CATS["all"]))
+    from minedojo_code.run.tasks import TEST_CATEGORIES
+
+    tasks = list(TEST_CATEGORIES.get(args.category, TEST_CATEGORIES["all"]))
     if args.limit > 0:
         tasks = tasks[:args.limit]
     if args.start > 0:
@@ -419,7 +420,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    return run_test_eval(args)
+    return run_test(args)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ retrieved skill is marked ``helpful`` (success) or ``harmful`` (failure)
 with confidence 0.5. This guarantees the evolve loop never stalls just
 because the credit assigner had a bad day.
 
-Usage (called from run_evolve.py main loop, paper Algo 1 step 2):
+Usage (called from train.py main loop, paper Algo 1 step 2):
 
     credit = assign_credit(
         task=task_dict,

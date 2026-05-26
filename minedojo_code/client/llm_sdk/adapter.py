@@ -318,7 +318,7 @@ def create_llm(
     """Build a _SimpleLLM using OPENAI_* env vars.
 
     ``config_name`` is accepted for signature compatibility but ignored — all
-    values come from env (same source of truth as run.sh / dynamic_client.py).
+    values come from env (same source of truth as dynamic_client.py).
     """
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     base_url = (

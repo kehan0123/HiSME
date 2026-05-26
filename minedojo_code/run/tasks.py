@@ -1587,8 +1587,106 @@ TECHTREE = [
 
 
 CATEGORIES = {
+    "all": COMBAT + HARVEST + SURVIVAL + TECHTREE,
     "combat": COMBAT,
     "harvest": HARVEST,
     "survival": SURVIVAL,
     "techtree": TECHTREE,
+}
+
+
+_ALL_TASKS_BY_ID = {t["task_id"]: t for t in HARVEST + TECHTREE}
+
+_TRAIN_SPEC = [
+    ("harvest_1_log_plains", "TA_collect_natural"),
+    ("harvest_1_log_forest", "TA_collect_natural"),
+    ("harvest_1_log_taiga", "TA_collect_natural"),
+    ("harvest_1_planks_plains", "TB_craft_wood"),
+    ("harvest_1_planks_swampland", "TB_craft_wood"),
+    ("harvest_1_stick_plains", "TB_craft_wood"),
+    ("harvest_1_stick_swampland", "TB_craft_wood"),
+    ("harvest_1_crafting_table_jungle", "TB_craft_wood"),
+    ("harvest_1_crafting_table_taiga", "TB_craft_wood"),
+    ("harvest_1_crafting_table_swampland", "TB_craft_wood"),
+    ("harvest_1_apple_forest", "TA_collect_natural"),
+    ("harvest_1_reeds_swampland", "TA_collect_natural"),
+    ("harvest_1_chest_jungle", "TB_craft_wood"),
+    ("harvest_1_chest_taiga", "TB_craft_wood"),
+    ("harvest_1_chest_swampland", "TB_craft_wood"),
+    ("techtree_from_wood_to_stone_pickaxe", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_sword", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_axe", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_hoe", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_shovel", "TC_mine_stone"),
+    ("harvest_1_stone_button", "TC_mine_stone"),
+    ("harvest_1_stone_pressure_plate", "TC_mine_stone"),
+    ("harvest_1_stone_slab", "TC_mine_stone"),
+    ("harvest_1_furnace_with_crafting_table", "TC_mine_stone"),
+    ("harvest_8_cobblestone_with_wooden_pickaxe", "TC_mine_stone"),
+]
+
+_TEST_SPEC = [
+    ("harvest_1_log_jungle", "TA_collect_natural"),
+    ("harvest_1_log_swampland", "TA_collect_natural"),
+    ("harvest_1_planks_forest", "TB_craft_wood"),
+    ("harvest_1_planks_jungle", "TB_craft_wood"),
+    ("harvest_1_planks_taiga", "TB_craft_wood"),
+    ("harvest_1_stick_forest", "TB_craft_wood"),
+    ("harvest_1_stick_jungle", "TB_craft_wood"),
+    ("harvest_1_stick_taiga", "TB_craft_wood"),
+    ("harvest_1_crafting_table_plains", "TB_craft_wood"),
+    ("harvest_1_crafting_table_forest", "TB_craft_wood"),
+    ("harvest_1_chest_plains", "TB_craft_wood"),
+    ("harvest_1_chest_forest", "TB_craft_wood"),
+    ("harvest_8_stick_plains", "TB_craft_wood"),
+    ("harvest_8_stick_jungle", "TB_craft_wood"),
+    ("harvest_8_stick_taiga", "TB_craft_wood"),
+    ("harvest_1_stone_plains", "TC_mine_stone"),
+    ("harvest_1_stone_jungle", "TC_mine_stone"),
+    ("harvest_1_stone_taiga", "TC_mine_stone"),
+    ("harvest_1_stone_forest", "TC_mine_stone"),
+    ("harvest_1_stone_swampland", "TC_mine_stone"),
+    ("harvest_1_furnace_plains", "TC_mine_stone"),
+    ("harvest_1_furnace_forest", "TC_mine_stone"),
+    ("harvest_1_furnace_taiga", "TC_mine_stone"),
+    ("harvest_1_furnace_jungle", "TC_mine_stone"),
+    ("harvest_1_furnace_swampland", "TC_mine_stone"),
+    ("techtree_from_barehand_to_wooden_sword", "TD_techtree_wood"),
+    ("techtree_from_barehand_to_wooden_pickaxe", "TD_techtree_wood"),
+    ("techtree_from_barehand_to_wooden_axe", "TD_techtree_wood"),
+    ("techtree_from_barehand_to_wooden_hoe", "TD_techtree_wood"),
+    ("techtree_from_barehand_to_wooden_shovel", "TD_techtree_wood"),
+]
+
+
+def _materialize(spec):
+    tasks = []
+    for task_id, tier in spec:
+        if task_id not in _ALL_TASKS_BY_ID:
+            raise ValueError(f"task_id {task_id} not found in MineDojo task list")
+        task = _ALL_TASKS_BY_ID[task_id].copy()
+        task["tier"] = tier
+        tasks.append(task)
+    return tasks
+
+
+TRAIN_TASKS = _materialize(_TRAIN_SPEC)
+TEST_TASKS = _materialize(_TEST_SPEC)
+
+assert len(TRAIN_TASKS) == 25, f"Expected 25 train tasks, got {len(TRAIN_TASKS)}"
+assert len(TEST_TASKS) == 30, f"Expected 30 test tasks, got {len(TEST_TASKS)}"
+assert not (
+    {t["task_id"] for t in TRAIN_TASKS} & {t["task_id"] for t in TEST_TASKS}
+), "train/test task ids must not overlap"
+
+TRAIN_CATEGORIES = {
+    "all": TRAIN_TASKS,
+    "harvest": [t for t in TRAIN_TASKS if t["task_id"].startswith("harvest_")],
+    "techtree": [t for t in TRAIN_TASKS if t["task_id"].startswith("techtree_")],
+}
+
+TEST_CATEGORIES = {
+    "all": TEST_TASKS,
+    "harvest": [t for t in TEST_TASKS if t["task_id"].startswith("harvest_")],
+    "techtree": [t for t in TEST_TASKS if t["task_id"].startswith("techtree_")],
 }
