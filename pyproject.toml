@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hisme"
+version = "0.1.0"
+description = "HiSME benchmark artifact for skill extraction, retrieval, maintenance, and evaluation."
+requires-python = ">=3.10"
+dependencies = [
+  "anthropic>=0.34.0",
+  "datasets>=2.19.0",
+  "openai>=1.30.0",
+]
+
+[project.optional-dependencies]
+pgvector = [
+  "pgvector>=0.2.5",
+  "sqlalchemy>=2.0.0",
+  "sqlmodel>=0.0.16",
+]
+
+[tool.setuptools.packages.find]
+include = ["aime*", "bfcl*", "common*"]
