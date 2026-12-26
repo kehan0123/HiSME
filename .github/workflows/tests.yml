@@ -1,0 +1,26 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e '.[dev]'
+      - run: ruff check --select F821,F822,F823,F811,E9 bfcl common minedojo_code tests runtime
+      - run: python -m bfcl --mode validate-manifest
+      - run: python -m minedojo_code.run.train --dry-run --category all
+      - name: Prepare official BFCL data and checker
+        run: |
+          python -m pip download --only-binary=:all: --no-deps -d data/vendor bfcl-eval==2026.3.23
+          python -m zipfile -e data/vendor/bfcl_eval-2026.3.23-py3-none-any.whl data/bfcl
+      - run: python -m pytest -q
+        env:
+          BFCL_OFFICIAL_UNPACK: ${{ github.workspace }}/data/bfcl

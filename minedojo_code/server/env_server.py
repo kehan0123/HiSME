@@ -963,6 +963,8 @@ class MineDojoEnvState:
                 "reset_index": self.reset_index,
                 "reward": self.last_reward,
                 "done": self.last_done,
+                "task_success": (bool(self.env.is_successful)
+                                 if hasattr(self.env, "is_successful") else None),
                 "info": self.last_info,
                 "video_path": video_path,
                 "video_frames": len(controller.frames),
@@ -1611,7 +1613,7 @@ class MineDojoRequestHandler(BaseHTTPRequestHandler):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MineDojo multi-env HTTP server")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=10000)
     parser.add_argument("--task-id", default="harvest_1_planks_plains")
     parser.add_argument("--seed", type=int, default=0)

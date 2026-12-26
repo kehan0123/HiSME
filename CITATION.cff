@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "Please cite the HiSME paper when using this code."
+type: software
+title: HiSME
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/kehan0123/HiSME"
+authors: &authors
+  - family-names: Li
+    given-names: Xujun
+  - family-names: Zheng
+    given-names: Kehan
+  - family-names: Zhao
+    given-names: Mingyuan
+  - family-names: Geng
+    given-names: Yize
+  - family-names: Zhou
+    given-names: Jinfeng
+  - family-names: Zhu
+    given-names: Qi
+  - family-names: Mi
+    given-names: Fei
+  - family-names: Shang
+    given-names: Lifeng
+  - family-names: Huang
+    given-names: Minlie
+  - family-names: Wang
+    given-names: Hongning
+preferred-citation:
+  type: article
+  title: "You Live More Than Once: Towards Hierarchical Skill Meta-Evolving"
+  authors: *authors
+  journal: "arXiv"
+  year: 2026
+  doi: "10.48550/arXiv.2605.28390"
+  url: "https://arxiv.org/abs/2605.28390"

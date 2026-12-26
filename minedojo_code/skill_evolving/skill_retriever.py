@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from .embedding_config import embedding_credentials
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,7 +50,7 @@ class SkillEvolvingRetriever:
         )
         self.top_k = int(os.environ.get("SKILL_RETRIEVAL_TOP_K", top_k or 3))
         self.similarity_threshold = float(
-            os.environ.get("SKILL_RETRIEVAL_SIMILARITY", similarity_threshold or 0.5)
+            os.environ.get("SKILL_RETRIEVAL_SIMILARITY", 0.5 if similarity_threshold is None else similarity_threshold)
         )
         self._local_store_cache = None
         self._local_store_mtime: Optional[float] = None
@@ -95,19 +96,7 @@ class SkillEvolvingRetriever:
         try:
             store = self._load_local_store()
 
-            # Paper §3.1.4 says executor retrieval is restricted to active
-            # skills. But that creates a chicken-and-egg deadlock for cold
-            # starts: a skill enters as `pending` (§3.1.7), can only be
-            # promoted to `active` when reuse counters cross threshold
-            # (used_count≥2 ratio≥0.5), and counters only advance when the
-            # skill is retrieved — which it never will be while pending.
-            #
-            # So we default to including pending (active+pending), which
-            # lets the fast-path promote skills that actually get reused.
-            # Once the pool of active skills is non-empty, TF-IDF naturally
-            # prefers them anyway. Operators who want strict §3.1.4 behavior
-            # (e.g. with a warm-started store) can set
-            # SKILL_RETRIEVE_ACTIVE_ONLY=1 to opt out.
+            # The held-out runner explicitly selects active-only retrieval.
             active_only = os.environ.get(
                 "SKILL_RETRIEVE_ACTIVE_ONLY", "0"
             ).strip() == "1"
@@ -118,16 +107,20 @@ class SkillEvolvingRetriever:
             else:
                 candidates = list(getattr(store, "skills", []))
 
+            task_id = os.getenv("DYNAMIC_TASK_ID", "")
+            candidates = [sk for sk in candidates if not sk.stale and
+                          task_id not in (sk.retrieval_guard or {}).get("harmful_task_ids", [])]
             # Backend dispatch: SKILL_RETRIEVER_BACKEND ∈
             #   "embedding"  → OpenAI embeddings via the configured gateway
             #                  (text-embedding-3-small by default), with a
             #                  graceful fall-through to bow on API failure.
-            #   "bow" (default for backwards compat) → bag-of-words TF cosine
+            #   "bow" → bag-of-words TF cosine
             #                  through SkillStore.retrieve()
             backend = os.environ.get(
                 "SKILL_RETRIEVER_BACKEND", "embedding"
             ).strip().lower()
-            if backend == "embedding":
+            embedding_key, _ = embedding_credentials()
+            if backend == "embedding" and embedding_key and not embedding_key.startswith("sk-ant-"):
                 emb_skills = self._retrieve_local_embedding(
                     query=query, top_k=top_k,
                     candidates=candidates,
@@ -169,7 +162,6 @@ class SkillEvolvingRetriever:
             print(f"[SkillRetrieval] local store retrieval failed: {exc}")
             return []
 
-    # ── Embedding backend (paper-faithful) ──────────────────────────────────
 
     _EMB_LOCK = threading.Lock()
     # Per-process cache, keyed by (store_path, store_mtime, active_only):
@@ -219,7 +211,7 @@ class SkillEvolvingRetriever:
         # don't re-embed the corpus.
         key = (str(self.local_store_path),
                self._local_store_mtime or 0.0,
-               bool(active_only))
+               bool(active_only), tuple(s.name for s in candidates))
         with self._EMB_LOCK:
             cached = self._emb_cache.get(key)
             if cached is not None:
@@ -241,11 +233,7 @@ class SkillEvolvingRetriever:
                 # fall back to OPENAI_API_*. This lets parent process use an
                 # Anthropic key for LLM and a Zhipu (or other) key for
                 # embeddings simultaneously.
-                emb_key = (os.environ.get("SKILL_EMBEDDING_API_KEY")
-                           or os.environ.get("OPENAI_API_KEY", ""))
-                emb_base = (os.environ.get("SKILL_EMBEDDING_BASE_URL")
-                            or os.environ.get("OPENAI_API_BASE")
-                            or os.environ.get("OPENAI_BASE_URL", ""))
+                emb_key, emb_base = embedding_credentials()
                 emb_dim_env = os.environ.get("SKILL_EMBEDDING_DIMENSIONS")
                 emb_kwargs: Dict[str, Any] = {
                     "model": emb_model, "input": corpus_texts}
@@ -288,11 +276,7 @@ class SkillEvolvingRetriever:
 
         # Encode query
         try:
-            emb_key = (os.environ.get("SKILL_EMBEDDING_API_KEY")
-                       or os.environ.get("OPENAI_API_KEY", ""))
-            emb_base = (os.environ.get("SKILL_EMBEDDING_BASE_URL")
-                        or os.environ.get("OPENAI_API_BASE")
-                        or os.environ.get("OPENAI_BASE_URL", ""))
+            emb_key, emb_base = embedding_credentials()
             emb_dim_env = os.environ.get("SKILL_EMBEDDING_DIMENSIONS")
             emb_kwargs: Dict[str, Any] = {
                 "model": os.environ.get(
@@ -313,7 +297,14 @@ class SkillEvolvingRetriever:
                   f"falling back to BoW", flush=True)
             return None
 
-        sims = corpus_emb @ q_emb     # (n,) cosine similarities
+        # Blend cosine similarity with lexical and controller-call evidence.
+        from .skill_manager.skill_store import _cosine, _tokenize
+        from .overlap_graph import _extract_tools_from_skill
+        query_tokens = _tokenize(query)
+        lexical = [_cosine(query_tokens, _tokenize(self._skill_embedding_text(s))) for s in cached_skills]
+        compatible = [bool(set(query_tokens) & _extract_tools_from_skill(s)) for s in cached_skills]
+        sims = 0.75 * (corpus_emb @ q_emb) + 0.15 * np.array(lexical) + 0.10 * np.array(compatible)
+        sims -= np.array([0.05 if s.status == "pending" else 0.0 for s in cached_skills])
         order = np.argsort(-sims)[: top_k * 2]   # over-fetch then filter
 
         skills: List[RetrievedSkill] = []
@@ -326,9 +317,7 @@ class SkillEvolvingRetriever:
                 continue
             sim = float(sims[int(idx)])
             if sim < self.similarity_threshold:
-                # below threshold — keep going only until we have a skill
-                if skills:
-                    break
+                break
             skills.append(
                 RetrievedSkill(
                     skill_id=idx_pos,

@@ -115,17 +115,9 @@ def inventory_items(obs: Dict[str, Any]) -> List[Tuple[str, float]]:
     return result
 
 
-# ── done=True sanity check (paper §3.1.5 — guard against MineDojo's `done`
-#    conflating `_is_successful` with `is_terminated`) ─────────────────────
-#
-# MineDojo's `MetaTaskBase.step` returns `done = is_terminated OR _is_successful`.
-# `is_terminated` includes death / server timeout / internal aborts. The env
-# server only forwards `done`, so dynamic_client used to count an `is_terminated`
-# event as a task success. Concrete fakes seen in the historical run:
-#     leather_leggings learn ep00_010 → done=True at round 48,
-#         final_inventory=[('dirt', 4)]  ← agent died, no leggings crafted.
-# This helper re-checks the inventory against the task's expected target item
-# before accepting done=True as a success.
+# MineDojo terminates on either task success or episode termination. The
+# server reports the success flag separately. Older Harvest servers need
+# an exact inventory check before their terminal response can count.
 
 # Mapping conventions:
 #   * Task IDs encode the target item in plain English (e.g. "harvest_1_log_*"
@@ -143,7 +135,7 @@ _TASKID_TO_INVENTORY_ALIAS: Dict[str, List[str]] = {
     "planks": ["planks", "wooden_planks", "oak_planks", "spruce_planks",
                "birch_planks", "jungle_planks", "acacia_planks",
                "dark_oak_planks"],
-    "log": ["log", "log2"],
+    "log": ["log2", "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "dark_oak_log"],
     "leggings": ["leather_leggings", "iron_leggings", "diamond_leggings",
                  "chainmail_leggings", "golden_leggings"],
     "boots": ["leather_boots", "iron_boots", "diamond_boots",
@@ -156,45 +148,22 @@ _TASKID_TO_INVENTORY_ALIAS: Dict[str, List[str]] = {
 
 
 def _parse_task_target(task_id: str) -> Optional[Tuple[List[str], int]]:
-    """Heuristic: extract (acceptable_inventory_names, qty) from a task_id.
-
-    Returns None if we can't tell — caller should NOT block on done=True
-    in that case (we'd rather false-positive than false-negative when our
-    parser doesn't know the task).
-    """
-    if not task_id:
-        return None
-    tid = task_id.lower()
-
-    # harvest_<qty>_<item-tokens...>_<biome>
-    #   e.g. harvest_1_log_plains          → (log, 1)
-    #        harvest_1_planks_forest       → (planks, 1)
-    #        harvest_1_apple_forest        → (apple, 1)
-    #        harvest_1_iron_pickaxe_forest → (iron_pickaxe, 1)
-    m = re.match(r"^harvest_(\d+)_(.+?)_([a-z_]+?)$", tid)
-    if m:
-        qty = int(m.group(1))
-        # The middle group is greedy — strip the biome suffix. Common biomes:
-        biomes = {
-            "plains", "forest", "taiga", "swampland", "jungle",
-            "extreme_hills", "savanna", "desert", "mesa",
-            "ice_plains", "ice_mountains", "snowy_taiga",
-            "birch_forest", "roofed_forest", "cold_taiga",
-            "mushroom_island", "stone_beach", "deep_ocean",
-            "ocean", "river", "frozen_ocean", "frozen_river", "beach",
-            "mega_taiga", "savanna_plateau", "mesa_plateau",
-            "flower_forest", "sunflower_plains",
-        }
-        # Try to peel a biome off the right
-        parts = tid.split("_")
-        # find the longest known biome suffix
-        for cut in range(1, min(4, len(parts) - 2)):
-            cand = "_".join(parts[-cut:])
-            if cand in biomes:
-                item_tokens = "_".join(parts[2:-cut])
-                return _resolve_target_aliases(item_tokens, qty)
-        # fall back to using m.group(2) directly
-        return _resolve_target_aliases(m.group(2), qty)
+    """Resolve Harvest and Tech Tree item IDs without splitting compound items."""
+    tid = (task_id or "").lower()
+    match = re.fullmatch(r"harvest_(\d+)_(.+)", tid)
+    if match:
+        item = match[2].split("_with_", 1)[0]
+        biomes = (
+            "extreme_hills ice_plains ice_mountains snowy_taiga birch_forest roofed_forest "
+            "cold_taiga mushroom_island stone_beach deep_ocean frozen_ocean frozen_river "
+            "mega_taiga savanna_plateau mesa_plateau flower_forest sunflower_plains "
+            "plains forest taiga swampland jungle savanna desert mesa ocean river beach"
+        ).split()
+        for biome in biomes:
+            if item.endswith("_" + biome):
+                item = item.removesuffix("_" + biome)
+                break
+        return _resolve_target_aliases(item, int(match[1]))
 
     # techtree_from_<src>_to_<item-tokens...>[_<biome>]
     #   e.g. techtree_from_wood_to_stone_sword            → (stone_sword, 1)
@@ -260,10 +229,10 @@ def verify_done_true(
     Logic:
       1. Hard-fail if life_stats.life <= 0 (agent dead → can never succeed).
       2. If we know the task target, check inventory.
-      3. Otherwise (unknown task_id), trust env.
+      3. Reject unverified outcomes.
     """
     if not isinstance(obs, dict):
-        return True, "obs unavailable, trusting env done"
+        return False, "missing observation"
 
     life = _life_value(obs)
     if life is not None and life <= 0.0:
@@ -271,7 +240,7 @@ def verify_done_true(
 
     target = _parse_task_target(task_id)
     if target is None:
-        return True, f"unknown task '{task_id}', trusting env done"
+        return False, f"no success evidence for {task_id}"
 
     accepted_names, qty_needed = target
     inv_pairs = inventory_items(obs)
@@ -307,14 +276,24 @@ def _name_matches(inv_name: str, target: str) -> bool:
         # Treat space and underscore as equivalent
         return n.replace("_", " ")
 
-    a = _norm(inv_name)
-    b = _norm(target)
-    if a == b:
-        return True
-    # Allow target to be a substring (e.g. accept 'oak_log' for 'log')
-    if b in a:
-        return True
-    return False
+    return _norm(inv_name) == _norm(target)
+
+
+def verify_outcome(response: Dict[str, Any], task_id: str) -> Tuple[bool, str]:
+    """Use the task predicate, never the generated code or LLM's status."""
+    if not response.get("done"):
+        return False, "environment has not terminated"
+    obs = response.get("observation")
+    life = _life_value(obs)
+    if life is not None and life <= 0:
+        return False, "agent died"
+    verdict = response.get("task_success")
+    if isinstance(verdict, bool):
+        return verdict, f"runtime task predicate={verdict}"
+    # Older servers only returned done. Tech Tree additionally requires use.
+    if task_id.startswith("techtree_"):
+        return False, "Tech Tree needs task_success from the updated server"
+    return verify_done_true(obs, task_id=task_id)
 
 
 def top_lidar_blocks(obs: Dict[str, Any], limit: int = 16) -> List[Dict[str, Any]]:
@@ -904,8 +883,6 @@ def main() -> int:
     last_steps_used = 0
     trace_steps: List[Dict[str, Any]] = []
     status = "continue"
-    # paper §3.1.4 Algo 2: track skills already injected this task so the
-    # retriever doesn't re-inject the same skill block every round.
     injected_skill_names: Set[str] = set()
 
     try:
@@ -919,13 +896,6 @@ def main() -> int:
             # Retrieve skills unless running without skills.
             skills = []
             if retriever is not None:
-                # paper §3.1.4 retrieval query: use the LLM's most recent
-                # analysis as the "subtask" / current intent. Round 1 has
-                # no prior analysis → subtask stays "" and query falls back
-                # to task description alone (existing behavior). Round 2+
-                # uses the agent's latest reasoning to retrieve skills
-                # matching its actual current goal — much better signal
-                # than raw obs alone.
                 last_analysis = (
                     analysis_history[-1].strip() if analysis_history else ""
                 )
@@ -935,7 +905,6 @@ def main() -> int:
                     obs_text=obs_text_str,
                 )
             skill_names = [s.name for s in skills]
-            # paper §3.1.4 Algo 2: only inject skills not yet injected this task.
             new_skill_names = [n for n in skill_names if n not in injected_skill_names]
             new_skills_for_prompt = [s for s in skills if s.name in set(new_skill_names)]
             if new_skill_names:
@@ -1021,6 +990,7 @@ def main() -> int:
 
                     # Execute with retry on code bugs
                     max_code_retries = 2
+                    round_steps = 0
                     for code_attempt in range(1, max_code_retries + 2):
                         print(f"[Execute] attempt {code_attempt}/{max_code_retries + 1}", flush=True)
                         t0 = time.time()
@@ -1036,12 +1006,13 @@ def main() -> int:
                         error = str(exec_resp.get("error") or "")
                         logs = exec_resp.get("logs") or []
                         exec_log = "\n".join(str(l) for l in logs) if logs else ""
-                        steps_used = int(exec_resp.get("steps_used", 0))
+                        round_steps += int(exec_resp.get("steps_used", 0))
+                        steps_used = round_steps
                         wall_s = exec_resp.get("wall_time_s", rtt)
 
                         # Code bug → retry (not timeout/step limit)
                         is_code_bug = error and not exec_resp.get("timed_out") and not exec_resp.get("max_steps_exceeded")
-                        if is_code_bug and code_attempt <= max_code_retries:
+                        if is_code_bug and not exec_resp.get("done") and code_attempt <= max_code_retries:
                             print(f"[Execute] code error, asking LLM to fix:\n{truncate(error, 300)}", flush=True)
                             # Get fresh obs
                             try:
@@ -1083,56 +1054,12 @@ def main() -> int:
                     if exec_resp.get("observation"):
                         payload = exec_resp
 
-                    # Check env done. MineDojo's done flag is set whenever
-                    # _is_successful OR is_terminated; we have to disambiguate
-                    # here so a death/abort doesn't silently get logged as a
-                    # task success. See verify_done_true() for the rules.
-                    if exec_resp.get("done") and result.get("status") != "success":
-                        verify_obs = (exec_resp.get("observation") or {}) \
-                            if isinstance(exec_resp.get("observation"), dict) \
-                            else (payload.get("observation") or {})
-                        is_real, why = verify_done_true(
-                            verify_obs, task_id=args.task_id or "")
-                        if is_real:
-                            result["status"] = "success"
-                            result["summary"] = (
-                                (result.get("summary") or "")
-                                + f" (env done=True; verified: {why})"
-                            )
-                        else:
-                            result["status"] = "failed"
-                            result["summary"] = (
-                                (result.get("summary") or "")
-                                + f" (env done=True but FALSE-POSITIVE: {why})"
-                            )
-                            print(
-                                f"[Client] env done=True rejected as fake: {why}",
-                                flush=True,
-                            )
-                            # Try to recover: env is stuck in done=True state, but
-                            # the verifier confirmed the task is NOT actually done.
-                            # Recreate the env so subsequent rounds don't all hit
-                            # `RuntimeError: Attempted to step an environment
-                            # server with done=True`. We mark the round failed
-                            # but DO NOT abort the rest of the case.
-                            try:
-                                if client._try_recover_404("fake-done-recover"):
-                                    print(
-                                        f"[Client] recreated env after fake done "
-                                        f"({client.env_id}); continuing case",
-                                        flush=True,
-                                    )
-                                    # Treat exec_resp.done as cleared so the
-                                    # outer abort branch (line ~1167) doesn't
-                                    # trigger.
-                                    if isinstance(exec_resp, dict):
-                                        exec_resp["done"] = False
-                            except Exception as _exc:
-                                print(
-                                    f"[Client] fake-done recover failed: {_exc}; "
-                                    "case will abort next round",
-                                    flush=True,
-                                )
+                    verified, why = verify_outcome(exec_resp, args.task_id or "")
+                    if exec_resp.get("done"):
+                        result["status"] = "success" if verified else "failed"
+                        result["summary"] = f"{result.get('summary') or ''} ({why})"
+                    elif str(result.get("status", "")).lower() == "success":
+                        result["status"] = "continue"
 
                     status = str(result.get("status", "continue")).lower()
                     if status not in {"success", "failed", "continue"}:
@@ -1150,12 +1077,6 @@ def main() -> int:
                         analysis_history.append(analysis)
                     if len(analysis_history) > 10:
                         analysis_history = analysis_history[-10:]
-
-                    # LLM-declared status
-                    llm_status = str(envelope.get("status", "")).lower()
-                    if llm_status == "success" and status != "success":
-                        status = "success"
-                        result["status"] = "success"
 
                     print(
                         f"[Execute] status={status} steps={steps_used} wall={wall_s:.1f}s "
@@ -1181,10 +1102,6 @@ def main() -> int:
                 "obs_text": truncate(obs_text_str, 3000),
                 "queries": queries_this_round,
                 "retrieved_skills": skill_names,
-                # paper §3.1.4 Algo 2 fields. step_retrieved_skills mirrors
-                # `retrieved_skills` (kept for compat) and step_injected_skills
-                # holds only the names first-injected this round (skipped if
-                # the same skill was already injected on a previous round).
                 "step_retrieved_skills": list(skill_names),
                 "step_injected_skills": list(new_skill_names),
                 "llm_output": jsonable(envelope) if envelope else None,
@@ -1256,6 +1173,7 @@ def main() -> int:
         trace = {
             "query": task,
             "task_guidance": task_guidance,
+            "source_task_id": args.task_id,
             "trace_format": "codeact_v3",
             "steps": trace_steps,
             "analysis_history": analysis_history,
@@ -1289,17 +1207,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--task", default=os.environ.get("DYNAMIC_TASK", ""))
     p.add_argument("--task-id", dest="task_id", default=os.environ.get("DYNAMIC_TASK_ID", ""))
     p.add_argument("--env-id", dest="env_id", default=os.environ.get("DYNAMIC_ENV_ID", ""))
-    p.add_argument("--max-rounds", type=int, default=int(os.environ.get("DYNAMIC_MAX_ROUNDS", "25")))
+    p.add_argument("--max-rounds", type=int, default=int(os.environ.get("DYNAMIC_MAX_ROUNDS", "100")))
     p.add_argument("--max-steps-per-round", type=int, default=int(os.environ.get("DYNAMIC_MAX_STEPS_PER_ROUND", "0")))
     p.add_argument("--max-wall-time-s", type=float, default=float(os.environ.get("DYNAMIC_MAX_WALL_TIME_S", "45")))
     p.add_argument("--trace-dir", default=os.environ.get("AGENT_TRACE_DIR", "agent_traces"))
     p.add_argument("--log-dir", default=os.environ.get("DYNAMIC_LOG_DIR", "dynamic_logs"))
     p.add_argument("--wait-api-timeout", dest="wait_api_timeout", type=float, default=float(os.environ.get("MINEDOJO_API_WAIT_TIMEOUT", "360")))
     p.add_argument("--http-timeout", type=float, default=float(os.environ.get("MINEDOJO_API_HTTP_TIMEOUT", "90")))
-    p.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "z-ai/glm-5"))
-    p.add_argument("--api-base", default=os.environ.get("OPENAI_API_BASE", ""))
-    p.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
-    p.add_argument("--temperature", type=float, default=float(os.environ.get("OPENAI_TEMPERATURE", "0.3")))
+    p.add_argument("--model", default=os.getenv("OPENAI_MODEL") or os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6")
+    p.add_argument("--api-base", default=os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL", ""))
+    p.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", ""))
+    p.add_argument("--temperature", type=float, default=float(os.environ.get("OPENAI_TEMPERATURE", "0")))
     p.add_argument("--llm-timeout", type=int, default=int(os.environ.get("OPENAI_TIMEOUT", "240")))
     p.add_argument("--llm-max-retries", type=int, default=int(os.environ.get("OPENAI_MAX_RETRIES", "5")))
     p.add_argument("--llm-retry-initial-delay", type=float, default=float(os.environ.get("OPENAI_RETRY_INITIAL_DELAY", "2.0")))
@@ -1307,8 +1225,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stream", action="store_true", default=os.environ.get("OPENAI_STREAM", "0").lower() in {"1", "true", "yes", "on"})
     p.add_argument("--no-skills", action="store_true", default=os.environ.get("DYNAMIC_NO_SKILLS", "0").lower() in {"1", "true", "yes", "on"})
     args = p.parse_args()
-    if not args.api_base:
-        raise SystemExit("OPENAI_API_BASE or --api-base is required")
     if not args.api_key:
         raise SystemExit("OPENAI_API_KEY or --api-key is required")
     return args

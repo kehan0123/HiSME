@@ -1,24 +1,4 @@
-"""bundle_cases.py — paper §3.1.5 BuildFocusedBundleCases (Algo 3 lower half).
-
-Takes a :class:`CreditReport` plus the source learn-trace and emits a list of
-:class:`SkillBundleCase` ready to be appended to each skill's
-:class:`SkillBundle`. MineDojo can't ``SliceOfficialTaskSnapshot`` (no env
-replay), so a "fragment" is a structured projection of the relevant trace
-turns: code + observation excerpt + result summary + error string.
-
-Polarity gating mirrors paper Algo 3 exactly:
-
-  * negative case ⇐ judgment == harmful AND (confidence ≥ 0.65 OR used)
-  * positive case ⇐ judgment == helpful AND
-                     effect_type ∈ {token_saving, schema_help,
-                                    workflow_alignment, correctness_gain}
-  * integration case is always allowed (carries no extra gate beyond
-    suggestion polarity).
-
-Bundle size is bounded by polarity (default 2 each) and total (default 6),
-LRU on creation order — a direct translation of reference's
-``_trim_bundle_projection``.
-"""
+"""Build regression cases from credit events and trace fragments."""
 from __future__ import annotations
 
 import os
@@ -47,7 +27,7 @@ def _env_int(name: str, default: int) -> int:
 
 PER_POLARITY_LIMIT = _env_int("BUNDLE_CASE_LIMIT_PER_POLARITY", 2)
 TOTAL_LIMIT = _env_int("BUNDLE_MAX_TOTAL_CASES", 6)
-HARMFUL_CONFIDENCE_THRESHOLD = 0.65   # paper §3.1.5
+HARMFUL_CONFIDENCE_THRESHOLD = 0.65
 HELPFUL_EFFECT_TYPES = {
     "token_saving",
     "schema_help",
@@ -82,8 +62,6 @@ def build_focused_bundle_cases(
                 expected_contract=sug.expected_contract,
             )
             if not _fragment_is_complete(fragment):
-                # paper RecordEvidenceWithoutCase — keep evidence on the event,
-                # but don't materialize a case.
                 continue
             case = BundleCase(
                 case_id=make_case_id(
@@ -134,7 +112,6 @@ def append_cases_to_store(
         elif case.polarity == "integration":
             sk.bundle.integration_cases.append(case)
         else:
-            # paper Algo 3 only emits positive/negative/integration; skip neutral.
             continue
         appended.setdefault(target, []).append(case.case_id)
 
@@ -153,7 +130,7 @@ def append_cases_to_store(
 
 
 def _passes_polarity_gate(event: CreditEvent, suggestion: BundleCaseSuggestion) -> bool:
-    """paper Algo 3 polarity gating (verbatim)."""
+    """Check whether the credit event supports the proposed case."""
     if suggestion.polarity == "negative":
         if event.judgment != "harmful":
             return False
@@ -249,7 +226,7 @@ def _trim_bundle(
     per_polarity_limit: int,
     total_limit: int,
 ) -> bool:
-    """In-place trim mirroring reference's ``_trim_bundle_projection``.
+    """Trim the bundle in place.
 
     Strategy:
       1. cap each polarity to ``per_polarity_limit`` (drop oldest first)
@@ -307,12 +284,7 @@ def build_initial_bundle(
     source_trace: Dict[str, Any],
     source_round_indices: Sequence[int] | None = None,
 ) -> SkillBundle:
-    """paper §3.1.7 "initial bundle builder".
-
-    When a fresh skill is extracted from a successful trace, seed its bundle
-    with one positive case derived from the originating turns. This gives the
-    Bundle Tester something to validate against later.
-    """
+    """Seed a skill with a positive case from its successful source trace."""
     bundle = SkillBundle()
     if str(source_trace.get("final_status") or "").lower() != "success":
         return bundle

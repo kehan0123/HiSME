@@ -1,79 +1,7 @@
-"""overlap_graph.py — paper §3.1.2 / §3.1.8 Heterogeneous Overlap Graph G.
-
-Implements the four state object G from the paper:
-
-    G is a heterogeneous graph whose nodes are
-        * current-window trace segments
-        * active skills
-        * pending skills
-    edges encode
-        * lexical overlap (token-set Jaccard)
-        * embedding similarity (cosine, when available)
-        * tool/error similarity (set-based on tool names + error tokens)
-        * explicit skill-relation metadata (skill.relations)
-
-Designed for **incremental update** as in paper Algo 1 line 182:
-
-    G.incremental_update(segments_i, active_and_pending_skill_nodes(S))
-
-and **clique-based candidate selection** as in paper Algo 5 line 397-403:
-
-    cliques = G.find_candidate_cliques()
-    cliques = G.filter_cliques(
-        cliques,
-        require_current_window_trace_segment=True,
-        forbid_pure_skill_only=True,
-        require_train_task_coverage=True,
-    )
-
-Differences from the reference reference:
-
-  * Reference `maintenance_refactor.py` uses pair-only Jaccard with no graph
-    structure; this module materializes the actual heterogeneous graph so
-    refactor proposals can read clique nodes/edges per paper §3.1.8.
-  * No pgvector — embeddings (when set on a skill) are kept in-memory.
-  * Trace segment nodes are kept only for the current macro window
-    (`prune_old_segments(...)`) so memory does not grow.
-
-Node type keys:
-  * ``segment`` — produced from `extract_skills.RoundView` chunks
-  * ``skill_active``
-  * ``skill_pending``
-
-Edge type keys:
-  * ``lexical``  : Jaccard over token sets ≥ ``LEXICAL_THRESHOLD``
-  * ``embedding``: cosine over normalized embedding vectors ≥
-                  ``EMBEDDING_THRESHOLD``
-  * ``tool``     : intersect-over-union over tool / API names referenced
-  * ``relation`` : explicit relation pulled from `skill.retrieval_guard`
-                   (currently no producer; reserved for paper §3.1.8
-                   "UpdateSkillRelations").
-
-Usage:
-
-    G = OverlapGraph()
-    # in train.py main loop (paper Algo 1):
-    G.incremental_update(
-        trace_segments=segments_i,        # list[SegmentNode | dict]
-        active_skills=store.active_skills(),
-        pending_skills=store.pending_skills(),
-        current_round=task_idx,
-    )
-
-    # in macro_maintenance (paper Algo 5):
-    cliques = G.find_candidate_cliques()
-    cliques = G.filter_cliques(
-        cliques,
-        require_current_window_trace_segment=True,
-        forbid_pure_skill_only=True,
-        require_train_task_coverage=True,
-        min_size=2,
-    )
-    for clique in cliques:
-        proposal = refactor_llm(clique=clique, ...)
-"""
+"""Build a weighted overlap graph of trace segments and skills."""
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import os
 import re
@@ -98,7 +26,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-LEXICAL_THRESHOLD = _env_float("OVERLAP_GRAPH_LEXICAL_THRESHOLD", 0.18)
+MIN_EDGE_WEIGHT = _env_float("OVERLAP_GRAPH_MIN_WEIGHT", 0.18)
 EMBEDDING_THRESHOLD = _env_float("OVERLAP_GRAPH_EMBEDDING_THRESHOLD", 0.78)
 TOOL_THRESHOLD = _env_float("OVERLAP_GRAPH_TOOL_THRESHOLD", 0.34)
 SEGMENT_MAX_AGE_TASKS = _env_int("OVERLAP_GRAPH_SEGMENT_MAX_AGE", 30)
@@ -106,8 +34,6 @@ SEGMENT_MAX_AGE_TASKS = _env_int("OVERLAP_GRAPH_SEGMENT_MAX_AGE", 30)
 ``incremental_update`` so G doesn't blow up memory across long training."""
 
 CLIQUE_MAX_SIZE = _env_int("OVERLAP_GRAPH_CLIQUE_MAX_SIZE", 6)
-"""Hard cap on clique enumeration. paper says no cap, but enumeration is
-exponential; 6 is enough for practical refactor proposals."""
 
 CLIQUE_MIN_SIZE = _env_int("OVERLAP_GRAPH_CLIQUE_MIN_SIZE", 2)
 
@@ -136,14 +62,14 @@ class GraphEdge:
 
     a: str
     b: str
-    edge_type: str                 # "lexical" | "embedding" | "tool" | "relation"
+    edge_type: str
     weight: float
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class Clique:
-    """A connected sub-graph candidate. paper Algo 5: FindCandidateCliques."""
+    """A clique of related trace segments or skills."""
 
     nodes: List[str]               # node ids
     edges: List[GraphEdge]
@@ -156,7 +82,7 @@ class Clique:
         return any(n.startswith("sk::") for n in self.nodes)
 
     def is_pure_skill(self) -> bool:
-        """paper §3.1.8: forbid_pure_skill_only — all skill nodes, no segment."""
+        """Return whether the clique contains only skills."""
         return self.has_skill() and not self.has_segment()
 
     def skill_node_ids(self) -> List[str]:
@@ -191,6 +117,12 @@ def _tokenize(text: str) -> Set[str]:
             continue
         out.add(tok)
     return out
+
+
+@lru_cache(maxsize=2048)
+def _ngrams(text: str) -> Set[str]:
+    words = [w for w in _TOKEN_RE.findall(text.lower()) if w not in _STOPWORDS]
+    return set(words) | {a + " " + b for a, b in zip(words, words[1:])}
 
 
 def _jaccard(a: Set[str], b: Set[str]) -> float:
@@ -230,6 +162,7 @@ class OverlapGraph:
         self.edges: Dict[Tuple[str, str], List[GraphEdge]] = {}
         # neighbor lookup: id → set of neighbor ids
         self._adj: Dict[str, Set[str]] = {}
+        self._vectors: Dict[str, List[float]] = {}
 
     # ── Mutation API ────────────────────────────────────────────────────
 
@@ -278,7 +211,6 @@ class OverlapGraph:
         self._adj[a].add(b)
         self._adj[b].add(a)
 
-    # ── Incremental update (paper Algo 1 line 182, Algo 5 line 395) ─────
 
     def incremental_update(
         self,
@@ -341,59 +273,69 @@ class OverlapGraph:
         edges_added = 0
         new_ids_set = set(new_segment_ids) | set(new_skill_ids)
         all_ids = list(self.nodes.keys())
+        self._encode_nodes([self.nodes[n] for n in sorted(new_ids_set)])
 
-        for a in new_ids_set:
-            na = self.nodes.get(a)
-            if na is None:
-                continue
+        # Rebuild edges incident to changed nodes, including older segments
+        # whose IDs sort before the current node. Drop obsolete weights first.
+        for a in sorted(new_ids_set):
             for b in all_ids:
-                if b <= a:  # symmetric
+                if a == b or (b in new_ids_set and b < a):
                     continue
-                if b in new_ids_set or self._touched_recently(b, current_round):
-                    nb = self.nodes[b]
-                    edges_added += self._wire_pair(na, nb)
+                self.edges.pop(tuple(sorted((a, b))), None)
+                self._adj[a].discard(b)
+                self._adj[b].discard(a)
+                edges_added += self._wire_pair(self.nodes[a], self.nodes[b])
 
         report["edges_added"] = edges_added
         return report
 
-    def _touched_recently(self, node_id: str, current_round: int) -> bool:
-        n = self.nodes.get(node_id)
-        if n is None:
-            return False
-        return n.extracted_at_round >= current_round - 1
+    def _encode_nodes(self, nodes: Sequence[GraphNode]) -> None:
+        """Batch only new texts. No external requests without explicit embedding credentials."""
+        from .embedding_config import embedding_credentials
+        if not os.getenv("SKILL_EMBEDDING_API_KEY") or os.getenv("SKILL_RETRIEVER_BACKEND") == "bow":
+            return
+        from openai import OpenAI
+        key, base = embedding_credentials()
+        inputs = sorted({n.text for n in nodes if n.text and not n.embedding and n.text not in self._vectors})
+        if inputs:
+            client = OpenAI(api_key=key, base_url=base)
+            options = {"model": os.getenv("SKILL_EMBEDDING_MODEL", "text-embedding-3-small")}
+            if os.getenv("SKILL_EMBEDDING_DIMENSIONS"):
+                options["dimensions"] = int(os.environ["SKILL_EMBEDDING_DIMENSIONS"])
+            for i in range(0, len(inputs), 64):
+                batch = inputs[i:i + 64]
+                response = client.embeddings.create(input=batch, **options)
+                if len(response.data) != len(batch):
+                    raise ValueError("Incomplete graph embedding batch")
+                for row in response.data:
+                    self._vectors[batch[row.index]] = row.embedding
+        for node in nodes:
+            if not node.embedding:
+                node.embedding = self._vectors.get(node.text)
 
     def _wire_pair(self, a: GraphNode, b: GraphNode) -> int:
-        """Compute all edge types between a and b, add those above thresholds.
-        Returns the count of new edges actually written."""
-        n_added = 0
+        # Cosine of binary n-gram vectors discounts length differences
+        # between short observations and functions containing boilerplate.
+        left, right = _ngrams(a.text), _ngrams(b.text)
+        sparse = len(left & right) / math.sqrt(max(1, len(left) * len(right)))
+        semantic = _cosine(a.embedding or [], b.embedding or [])
+        errors = _jaccard(_tokenize(a.metadata.get("error", "")), _tokenize(b.metadata.get("error", "")))
+        tools = _jaccard(a.tools, b.tools)
+        weight = 0.45 * sparse + 0.35 * semantic + 0.20 * errors
+        if weight < MIN_EDGE_WEIGHT:
+            return 0
+        purity = []
+        if tools >= TOOL_THRESHOLD:
+            purity.append("tool")
+        if semantic >= EMBEDDING_THRESHOLD:
+            purity.append("embedding")
+        if errors > 0:
+            purity.append("error")
+        self._add_edge(a.id, b.id, "overlap", weight, {
+            "sparse": sparse, "semantic": semantic, "errors": errors, "purity": purity,
+        })
+        return 1
 
-        # lexical
-        ta = _tokenize(a.text)
-        tb = _tokenize(b.text)
-        lex = _jaccard(ta, tb)
-        if lex >= LEXICAL_THRESHOLD:
-            self._add_edge(a.id, b.id, "lexical", lex)
-            n_added += 1
-
-        # embedding
-        if a.embedding and b.embedding and len(a.embedding) == len(b.embedding):
-            cos = _cosine(a.embedding, b.embedding)
-            if cos >= EMBEDDING_THRESHOLD:
-                self._add_edge(a.id, b.id, "embedding", cos)
-                n_added += 1
-
-        # tool / error similarity
-        if a.tools and b.tools:
-            t_inter = len(a.tools & b.tools)
-            t_union = len(a.tools | b.tools)
-            tool_sim = t_inter / float(t_union) if t_union else 0.0
-            if tool_sim >= TOOL_THRESHOLD:
-                self._add_edge(a.id, b.id, "tool", tool_sim)
-                n_added += 1
-
-        return n_added
-
-    # ── Clique enumeration (paper Algo 5 line 397) ─────────────────────
 
     def find_candidate_cliques(
         self,
@@ -401,11 +343,7 @@ class OverlapGraph:
         max_size: int = CLIQUE_MAX_SIZE,
         min_size: int = CLIQUE_MIN_SIZE,
     ) -> List[Clique]:
-        """Find all maximal cliques up to ``max_size``.
-
-        We use a bounded Bron-Kerbosch — paper says "candidate cliques" not
-        "all maximal cliques", so we cap aggressively to keep this cheap.
-        """
+        """Find candidate cliques with a bounded Bron–Kerbosch search."""
         cliques: List[Clique] = []
 
         def bk(R: Set[str], P: Set[str], X: Set[str]) -> None:
@@ -417,11 +355,11 @@ class OverlapGraph:
                 return
             # pivot for efficiency
             if P or X:
-                pivot = max(P | X, key=lambda u: len(self._adj.get(u, set()) & P), default=None)
+                pivot = max(sorted(P | X), key=lambda u: len(self._adj.get(u, set()) & P), default=None)
                 pivot_neighbors = self._adj.get(pivot, set()) if pivot is not None else set()
             else:
                 pivot_neighbors = set()
-            for v in list(P - pivot_neighbors):
+            for v in sorted(P - pivot_neighbors):
                 v_neighbors = self._adj.get(v, set())
                 bk(R | {v}, P & v_neighbors, X & v_neighbors)
                 P = P - {v}
@@ -452,9 +390,9 @@ class OverlapGraph:
                 for e in self.edges.get(key, []):  # type: ignore[arg-type]
                     edge_list.append(e)
                     types.add(e.edge_type)
+                    types.update(e.metadata.get("purity", []))
         return Clique(nodes=ids_sorted, edges=edge_list, edge_types_present=types)
 
-    # ── Filter cliques (paper Algo 5 line 398-403) ─────────────────────
 
     def filter_cliques(
         self,
@@ -466,7 +404,7 @@ class OverlapGraph:
         min_train_task_coverage: int = 2,
         min_size: int = 2,
     ) -> List[Clique]:
-        """Apply the three hard filters from paper §3.1.8 / Algo 5."""
+        """Filter by clique size, node types and source task coverage."""
         out: List[Clique] = []
         for c in cliques:
             if len(c.nodes) < min_size:
@@ -525,6 +463,7 @@ class OverlapGraph:
             "n_skills_active": n_skill_a,
             "n_skills_pending": n_skill_p,
             "n_edges": n_edges,
+            "n_embedded": sum(bool(n.embedding) for n in self.nodes.values()),
         }
 
 
@@ -533,13 +472,7 @@ class OverlapGraph:
 
 @dataclass
 class SegmentNode:
-    """A trace segment surfaced for G. paper Algo 1 line 181 / §3.1.2.
-
-    Built by train from a successful learn trace's productive rounds —
-    typically each "productive segment" the extractor processed becomes one
-    SegmentNode here, so we can directly tie skills back to the segments
-    that motivated them.
-    """
+    """A group of trace steps used as one graph node."""
 
     segment_id: str                      # e.g. "<task_id>::seg<idx>"
     text: str                            # condensed obs+code+result
@@ -611,7 +544,7 @@ def _skill_to_node(sk: Any, current_round: int) -> Optional[GraphNode]:
 
 def _extract_tools_from_skill(sk: Any) -> Set[str]:
     """Heuristic: pick out controller.<tool>(... and known mc-API symbols
-    from the skill body. Used for the 'tool' edge type."""
+    from the skill body. Used for the clique purity check."""
     code = str(getattr(sk, "code", "") or "")
     tools: Set[str] = set()
     for m in re.finditer(r"controller\.(\w+)\s*\(", code):

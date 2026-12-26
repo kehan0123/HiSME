@@ -1,35 +1,4 @@
-"""extractor_feedback.py — paper §3.1.1 *M* (extractor feedback rules).
-
-Implements both flavors of M from paper §3:
-
-  1. **Statistical sliding-window** (default, no LLM cost) — tracks the
-     names of recently revoked / disabled skills and emits a short prompt
-     block "avoid producing skills similar to these".
-
-  2. **LLM-based TRL** (paper §3.1.8 last step ``Trl()``) — at every macro
-     boundary, calls an LLM to synthesize a small set of structured
-     extractor rules tagged with focus categories (`[scope]`,
-     `[contract]`, `[anti-pollution]`, `[reusability]`). Ported from
-     ``skill_evolving/reference/skill_repository/llm_maintenance.py:2697
-     update_role_rules_from_feedback_llm`` and adapted for minedojo's
-     SkillStore data shape.
-
-Toggle via env::
-
-    EVOLVE_TRL_LLM_ENABLED=1     # default 0 — off
-    EVOLVE_TRL_MAX_RULES=5        # default 5
-    EVOLVE_TRL_MODEL=...          # optional, falls back to OPENAI_MODEL
-    EVOLVE_TRL_AUDIT_LOG=...      # optional, where to dump every TRL call
-
-Wire-up::
-
-    # in macro_maintenance:
-    if rows:
-        M.update(rows)                    # always: stat sliding window
-        if M.llm_enabled:                 # optional LLM enrichment
-            M.refresh_llm_rules(rows)
-        # extractor prompt now reads M.render_for_extractor_prompt()
-"""
+"""Maintain role-specific feedback and prompt rules."""
 from __future__ import annotations
 
 import json
@@ -124,22 +93,15 @@ Tag each rule with one of: [scope] [contract] [anti-pollution]
 
 @dataclass
 class ExtractorFeedbackRules:
-    """Sliding window + optional LLM-synthesized rule bank.
+    """Recent outcomes and learned rules for one role."""
 
-    Public surface called from the rest of the system:
-      * ``update(rows)``     — always-on stat update (paper §3.1.1)
-      * ``refresh_llm_rules(rows, llm_client=...)`` — optional Trl() call
-      * ``render_for_extractor_prompt()`` — what gets pasted into the
-                                            extractor's system prompt
-      * ``current()`` / ``to_dict()`` / ``from_dict()`` — bookkeeping
-    """
-
+    role: str = "extractor"
+    replay: List[Dict[str, Any]] = field(default_factory=list)
     max_rules: int = 8
     recently_revoked: List[str] = field(default_factory=list)
     recently_disabled: List[str] = field(default_factory=list)
     recently_promoted: List[str] = field(default_factory=list)
 
-    # paper §3.1.8 LLM Trl() output
     llm_rules: List[Dict[str, str]] = field(default_factory=list)
     llm_analysis: str = ""
     llm_summary: str = ""
@@ -172,11 +134,10 @@ class ExtractorFeedbackRules:
         if len(self.recently_promoted) > self.max_rules:
             self.recently_promoted = self.recently_promoted[-self.max_rules:]
 
-    # ── LLM TRL refresh (paper §3.1.8 Trl()) ──────────────────────────────
 
     @property
     def llm_enabled(self) -> bool:
-        return _env_bool("EVOLVE_TRL_LLM_ENABLED", False)
+        return _env_bool("EVOLVE_TRL_LLM_ENABLED", True)
 
     def refresh_llm_rules(
         self,
@@ -198,12 +159,21 @@ class ExtractorFeedbackRules:
             return {"summary": "no_llm_client", "rules": list(self.llm_rules)}
 
         n_rules_cap = int(max_rules or _env_int("EVOLVE_TRL_MAX_RULES", self.llm_max_rules))
+        n_rules_cap = min(5, max(1, n_rules_cap))
         self.llm_max_rules = n_rules_cap
 
-        # Build the prompt (paper §3.1.8 + reference _role_rule_suffix layout)
         system = _TRL_SYSTEM_PROMPT.replace("{max_rules}", str(n_rules_cap))
+        if self.role != "extractor":
+            focus = {"refiner": "when to change a trigger, interface or implementation",
+                     "refactorer": "which cross-task evidence supports merging or separating skills"}
+            system = (
+                f"Update rules for the {self.role} only. Infer {focus[self.role]} from "
+                f"later evidence about its outputs. Keep at most {n_rules_cap} concise, "
+                "actionable rules. Preserve useful existing rules.\nReturn EXACTLY "
+                + system.split("Return EXACTLY ", 1)[1]
+            )
         user_blocks: List[str] = []
-        user_blocks.append("## Current Extractor Rules")
+        user_blocks.append(f"## Current {self.role} rules")
         if self.llm_rules:
             user_blocks.append(json.dumps(self.llm_rules, ensure_ascii=False, indent=2))
         else:
@@ -229,7 +199,9 @@ class ExtractorFeedbackRules:
         parsed = _parse_trl_text(reply, max_rules=n_rules_cap)
         # commit
         new_rules = parsed.get("rules") or []
-        if new_rules:
+        if new_rules and all(str(parsed.get(k) or "").strip() for k in ("analysis", "summary")):
+            for i, rule in enumerate(new_rules, 1):
+                rule["rule_id"] = f"{self.role}_rule_{i}"
             self.llm_rules = new_rules
             self.llm_analysis = str(parsed.get("analysis") or "")
             self.llm_summary = str(parsed.get("summary") or "")
@@ -303,6 +275,8 @@ class ExtractorFeedbackRules:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "role": self.role,
+            "replay": self.replay,
             "max_rules": self.max_rules,
             "recently_revoked": list(self.recently_revoked),
             "recently_disabled": list(self.recently_disabled),
@@ -319,11 +293,13 @@ class ExtractorFeedbackRules:
     def from_dict(cls, payload: Dict[str, Any] | None) -> "ExtractorFeedbackRules":
         payload = payload or {}
         return cls(
+            role=payload.get("role", "extractor"),
+            replay=list(payload.get("replay") or [])[-32:],
             max_rules=int(payload.get("max_rules") or 8),
             recently_revoked=list(payload.get("recently_revoked") or []),
             recently_disabled=list(payload.get("recently_disabled") or []),
             recently_promoted=list(payload.get("recently_promoted") or []),
-            llm_rules=list(payload.get("llm_rules") or []),
+            llm_rules=list(payload.get("llm_rules") or [])[:5],
             llm_analysis=str(payload.get("llm_analysis") or ""),
             llm_summary=str(payload.get("llm_summary") or ""),
             llm_last_updated_at=float(payload.get("llm_last_updated_at") or 0.0),
@@ -391,7 +367,7 @@ def _parse_trl_text(text: str, *, max_rules: int) -> Dict[str, Any]:
             rules.append({"focus": focus, "text": text_value})
     return {
         "analysis": analysis,
-        "summary": summary or (analysis[:180] if analysis else ""),
+        "summary": summary,
         "rules": _normalize_rules(rules, max_rules=max_rules),
     }
 

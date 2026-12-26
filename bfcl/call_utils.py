@@ -73,7 +73,13 @@ def expected_tool_names_for_turn(task: BenchmarkTask, turn_index: int) -> List[s
 
 
 def call_to_source(name: str, args: Dict[str, Any]) -> str:
-    return f"{name}({','.join(f'{key}={repr(value)}' for key, value in args.items())})"
+    # parse_call represents positional reference arguments as arg0, arg1, ...
+    positional = []
+    while f"arg{len(positional)}" in args:
+        positional.append(repr(args[f"arg{len(positional)}"]))
+    consumed = {f"arg{i}" for i in range(len(positional))}
+    keywords = [f"{key}={value!r}" for key, value in args.items() if key not in consumed]
+    return f"{name}({','.join(positional + keywords)})"
 
 
 def task_to_official_entry(task: BenchmarkTask) -> Dict[str, Any]:

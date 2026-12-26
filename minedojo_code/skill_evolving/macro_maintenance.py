@@ -1,19 +1,7 @@
-"""macro_maintenance.py — paper §3.1.8 / Algo 5: Macro Maintenance.
+"""Window-level refactoring, version-aware credit filtering and role feedback.
 
-Repository-level maintenance that runs every ``K_MACRO`` tasks (default 10).
-Tier A scope:
-
-  * conservative skill-credit filter (skills with strong harmful credit ≥ N times → disable)
-  * revoke unpromoted pending skills (paper §3.1.7)
-  * update extractor feedback rules M with the runtime feedback rows
-
-Tier A explicitly does NOT do:
-
-  * heterogeneous-graph clique refactoring (needs G with embeddings; deferred)
-  * affected-skill bundle gates for refactor proposals (depends on refactor)
-
-The interface keeps a ``refactor_hook`` parameter that's a no-op in Tier A
-but lets us plug in clique refactoring later without changing call sites.
+The training driver supplies the overlap graph and merge hook every five
+tasks. Updates for each role are driven by its own skill evidence.
 """
 from __future__ import annotations
 
@@ -40,7 +28,7 @@ def _env_int(name: str, default: int) -> int:
 CREDIT_FILTER_THRESHOLD = _env_int("MACRO_CREDIT_FILTER_THRESHOLD", 2)
 PENDING_MAX_AGE_TASKS = _env_int("EVOLVE_PENDING_MAX_AGE", 20)
 """Number of tasks since extraction beyond which a still-pending skill is
-revoked. Default = 20 (= 2 macro windows of 10). Override with
+revoked. Default = 20 (= 4 macro windows of 5). Override with
 ``EVOLVE_PENDING_MAX_AGE``."""
 
 
@@ -49,7 +37,7 @@ revoked. Default = 20 (= 2 macro windows of 10). Override with
 
 @dataclass
 class MaintenanceWindow:
-    """Snapshot of one macro window's worth of evidence (paper §3.1.3 W)."""
+    """Tasks and credit events collected since the last update."""
     window_idx: int
     task_ids: List[str] = field(default_factory=list)
     credit_events: List[Any] = field(default_factory=list)   # CreditEvent objs
@@ -87,28 +75,11 @@ def run_macro_maintenance(
     extractor_feedback: Optional[ExtractorFeedbackRules],
     refactor_hook: Optional[Callable[..., Dict[str, Any]]] = None,
     pending_max_age_tasks: Optional[int] = None,
-    # ── paper §3.1.8 G + Trl wiring (new) ──────────────────────────────
     overlap_graph: Optional[Any] = None,
     trl_llm_client: Optional[Any] = None,
+    role_feedback: Optional[Dict[str, ExtractorFeedbackRules]] = None,
 ) -> Dict[str, Any]:
-    """paper §3.1.8 Algo 5 main body.
-
-    Sub-steps in order (all optional except step 2/3):
-      1. **refactor_hook** — clique-driven refactoring (Algo 5 line 397-427).
-         When ``overlap_graph`` is supplied, the hook is invoked with
-         ``(store, window, overlap_graph)`` so it can read cliques.
-         Hook may return ``{"attempts": [...], "promoted_pending": [...],
-         "relations_added": [...]}`` — the latter two come from
-         PromotePendingEvidence + UpdateSkillRelations on accepted proposals.
-      2. **apply_conservative_credit_filter** — disable active skills with
-         strong harmful credit (Algo 5 line 429).
-      3. **revoke_unpromoted_pending** — drop pending skills that aged out
-         (Algo 5 line 430).
-      4. **update extractor_feedback rules M**:
-         (a) statistical sliding window (always)
-         (b) LLM-based Trl() (paper Algo 5 line 432) when
-             ``EVOLVE_TRL_LLM_ENABLED=1`` AND ``trl_llm_client`` provided.
-    """
+    """Refactor skills, filter the store and update role feedback."""
     report: Dict[str, Any] = {
         "phase": "macro",
         "window_idx": window.window_idx,
@@ -125,19 +96,8 @@ def run_macro_maintenance(
         "graph_stats": (overlap_graph.stats() if overlap_graph is not None else None),
     }
 
-    # ── Step 1: refactor (paper Algo 5 lines 397-427) ───────────────────
     if refactor_hook is not None:
-        try:
-            # Backward-compatible: hook may take (store, window) or
-            # (store, window, overlap_graph). Pass the optional kwarg.
-            try:
-                refactor_report = refactor_hook(
-                    store, window, overlap_graph=overlap_graph,
-                ) or {}
-            except TypeError:
-                refactor_report = refactor_hook(store, window) or {}
-        except Exception as exc:
-            refactor_report = {"error": f"{type(exc).__name__}: {exc}"}
+        refactor_report = refactor_hook(store, window, overlap_graph=overlap_graph) or {}
         report["refactor_attempts"] = list(refactor_report.get("attempts") or [])
         report["refactor_summary"] = refactor_report.get("summary") or ""
         report["promoted_pending"] = list(refactor_report.get("promoted_pending") or [])
@@ -158,77 +118,59 @@ def run_macro_maintenance(
         if pending_max_age_tasks is not None
         else PENDING_MAX_AGE_TASKS
     )
+    before_revoke = {sk.name: sk for sk in store.skills}
     revoked = store.revoke_unpromoted_pending(
         current_round=window.last_round_idx,
         max_age=int(age),
     )
     report["pending_revoked"] = list(revoked)
 
-    # ── Step 4: update extractor feedback rules M ───────────────────────
-    if extractor_feedback is not None:
-        rows = []
-        for name in revoked:
-            sk = store.get(name)
-            rows.append({
-                "action": "revoked",
-                "skill_name": name,
-                "description": (sk.description or "")[:300] if sk else "",
-                "code_preview": (sk.code or "")[:600] if sk else "",
-            })
-        for name in disabled:
-            sk = store.get(name)
-            rows.append({
-                "action": "disabled",
-                "skill_name": name,
-                "reason": reasons.get(name, ""),
-                "description": (sk.description or "")[:300] if sk else "",
-                "code_preview": (sk.code or "")[:600] if sk else "",
-            })
-        # paper §3.1.7: pending → active promotion is also runtime evidence
-        for name in report["promoted_pending"]:
-            sk = store.get(name)
-            rows.append({
-                "action": "promoted",
-                "skill_name": name,
-                "description": (sk.description or "")[:300] if sk else "",
-                "code_preview": (sk.code or "")[:600] if sk else "",
-            })
-        # ── Also capture micro fast-path promotions (§3.1.7) ─────────────
-        # Micro promotes happen during phase 2 (per-case) and are NOT
-        # reflected in report["promoted_pending"] (which only comes from
-        # refactor hook). Scan the store for skills promoted within this
-        # window's round range so TRL can learn from positive evidence.
-        _already_in_rows = {r["skill_name"] for r in rows}
-        _first_round = max(0, window.last_round_idx - len(window.task_ids) + 1)
-        for sk in store.active_skills():
-            if (sk.promoted_at_round >= _first_round
-                    and sk.promoted_at_round <= window.last_round_idx
-                    and sk.name not in _already_in_rows):
-                rows.append({
-                    "action": "promoted",
-                    "skill_name": sk.name,
-                    "description": (sk.description or "")[:300],
-                    "code_preview": (sk.code or "")[:600],
-                })
-        if rows:
-            extractor_feedback.update(rows)
-        report["extractor_feedback_update"] = {
-            "updated": bool(rows),
-            "rows_seen": len(rows),
-            "current_revoked": list(extractor_feedback.recently_revoked),
-            "current_disabled": list(extractor_feedback.recently_disabled),
-            "current_promoted": list(extractor_feedback.recently_promoted),
-        }
-        # ── Step 4b: LLM-based Trl() (paper Algo 5 line 432) ─────────────
-        if extractor_feedback.llm_enabled and trl_llm_client is not None and rows:
-            trl_report = extractor_feedback.refresh_llm_rules(
-                rows, llm_client=trl_llm_client,
-            )
-            report["trl_llm_update"] = {
-                "called": True,
-                **{k: v for k, v in (trl_report or {}).items() if k != "raw_reply"},
-            }
-
+    # Algorithm 5. Only use observations about the role's own outputs.
+    banks = role_feedback or ({"extractor": extractor_feedback} if extractor_feedback else {})
+    by_role = {role: [] for role in banks}
+    observed = set()
+    for event in window.credit_events:
+        ev = event if isinstance(event, dict) else event.as_dict()
+        observed.add((ev.get("skill_name"), ev.get("skill_version", 0)))
+    for sk in before_revoke.values():
+        role = sk.source_role
+        if role not in banks:
+            continue
+        action = "observed"
+        if sk.name in revoked:
+            action = "revoked"
+        elif sk.name in disabled:
+            action = "disabled"
+        elif sk.promoted_at_round >= max(0, window.last_round_idx - len(window.task_ids) + 1):
+            action = "promoted"
+        elif (sk.name, sk.version) not in observed and (sk.name, 0) not in observed:
+            continue
+        if not (sk.helpful_count or sk.harmful_count or sk.neutral_count or action != "observed"):
+            continue
+        parent = sk.history[-1].get("snapshot", {}) if sk.history else {}
+        by_role[role].append({
+            "skill_name": sk.name, "version": sk.version, "action": action,
+            "description": sk.description[:240], "code_preview": sk.code[:300],
+            "helpful": sk.helpful_count, "harmful": sk.harmful_count,
+            "neutral": sk.neutral_count, "uncertain": sk.uncertain_count,
+            "used": sk.used_count, "exposed": sk.exposure_count, "bundle": sk.last_gate,
+            "parent": {k: parent[k] for k in ("version", "description", "helpful_count",
+                       "harmful_count", "last_gate") if k in parent},
+        })
+    report["role_updates"] = {}
+    for role, bank in banks.items():
+        rows = by_role[role]
+        if role == "extractor":
+            bank.update(rows)
+            report["extractor_feedback_update"] = {"updated": bool(rows), "rows_seen": len(rows)}
+        bank.replay = (bank.replay + rows)[-32:]
+        info = {"called": False, "rows_seen": len(rows)}
+        if rows and bank.llm_enabled and trl_llm_client is not None:
+            update = bank.refresh_llm_rules(bank.replay[-8:], llm_client=trl_llm_client)
+            info.update(called=True, summary=update.get("summary"), rules=bank.llm_rules)
+        report["role_updates"][role] = info
+        if role == "extractor":
+            report["trl_llm_update"] = info
     return report
 
 
@@ -240,43 +182,34 @@ def apply_conservative_credit_filter(
     store: SkillStore,
     credit_events: Sequence[Any],
     threshold: int = CREDIT_FILTER_THRESHOLD,
+    positive_threshold: int = 2,
 ) -> tuple[list[str], dict[str, str]]:
-    """Disable any **active** skill that received ``threshold`` or more
-    strong harmful credit events (confidence ≥ 0.65) within the macro window.
-
-    Direct port of reference ``_apply_skill_credit_filter`` (§3.1.8).
-    """
+    """Count evidence for the current version of each skill."""
     harmful_count: Dict[str, int] = defaultdict(int)
+    helpful_count: Dict[str, int] = defaultdict(int)
     last_reason: Dict[str, str] = {}
     for ev in credit_events or []:
-        # Accept both CreditEvent objects and dicts (defensive)
-        if isinstance(ev, dict):
-            judgment = str(ev.get("judgment") or "").lower()
-            confidence = float(ev.get("confidence") or 0.0)
-            name = str(ev.get("skill_name") or "")
-            reason = str(ev.get("reason") or "")
-        else:
-            judgment = str(getattr(ev, "judgment", "") or "").lower()
-            confidence = float(getattr(ev, "confidence", 0.0) or 0.0)
-            name = str(getattr(ev, "skill_name", "") or "")
-            reason = str(getattr(ev, "reason", "") or "")
-        if judgment != "harmful" or not name:
+        row = ev if isinstance(ev, dict) else ev.as_dict()
+        name = row.get("skill_name")
+        sk = store.get(name)
+        if sk is None or row.get("skill_version") not in (None, 0, sk.version):
             continue
-        if confidence < 0.65:
-            continue
-        harmful_count[name] += 1
-        last_reason[name] = reason
+        if row.get("judgment") == "helpful":
+            helpful_count[name] += 1
+        elif row.get("judgment") == "harmful":
+            harmful_count[name] += 1
+            last_reason[name] = str(row.get("reason") or "")
 
     disabled: List[str] = []
     reasons: Dict[str, str] = {}
     for name, n in harmful_count.items():
-        if n < threshold:
+        if n < threshold or helpful_count[name] >= positive_threshold:
             continue
         sk = store.get(name)
         if sk is None or sk.status != "active":
             continue
         msg = (
-            f"macro_credit_filter: {n} strong harmful events; "
+            f"macro_credit_filter: {n} harmful events; "
             f"last_reason: {last_reason.get(name, '')[:200]}"
         )
         if store.disable(name, reason=msg):

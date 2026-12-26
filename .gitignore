@@ -7,3 +7,22 @@ data/
 results/
 *.log
 
+.env.*
+!.env.example
+*.pem
+*.key
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+agent_traces/
+dynamic_logs/
+skills_store*.json*
+frozen_store.json
+checkpoints/
+*.jsonl
+.venv-*/
+videos/

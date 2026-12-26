@@ -1,0 +1,45 @@
+--- a/minedojo/tasks/__init__.py
++++ b/minedojo/tasks/__init__.py
+@@ -477,7 +477,8 @@
+ 
+ def _specific_task_make(task_id: str, *args, **kwargs):
+     assert task_id in ALL_TASKS_SPECS, f"Invalid task id provided {task_id}"
+-    task_specs = ALL_TASKS_SPECS[task_id]
++    import copy
++    task_specs = copy.deepcopy(ALL_TASKS_SPECS[task_id])
+ 
+     # handle list of inventory items
+     if "initial_inventory" in task_specs:
+@@ -488,6 +489,10 @@
+ 
+     # pop prompt from task specs because it is set from programmatic yaml
+     task_specs.pop("prompt")
++
++    # allow kwargs to override task_specs
++    for key in list(kwargs.keys()):
++        task_specs.pop(key, None)
+ 
+     # meta task
+     meta_task_cls = task_specs.pop("__cls__")
+--- a/minedojo/sim/Malmo/Minecraft/build.gradle
++++ b/minedojo/sim/Malmo/Minecraft/build.gradle
+@@ -1,9 +1,8 @@
+ // For those who want the bleeding edge
+ buildscript {
+     repositories {
+-
++        mavenLocal()
+         maven { url 'https://jitpack.io' }
+-        jcenter()
+         mavenCentral()
+         maven {
+             name = "forge"
+@@ -16,7 +15,7 @@
+     }
+     dependencies {
+         classpath 'org.ow2.asm:asm:6.0'
+-        classpath('com.github.SpongePowered:MixinGradle:dcfaf61'){ // 0.6
++        classpath('org.spongepowered:mixingradle:0.6-SNAPSHOT'){ // 0.6
+             // Because forgegradle requires 6.0 (not -debug-all) while mixingradle depends on 5.0
+             // and putting mixin right here will place it before forge in the class loader
+             exclude group: 'org.ow2.asm', module: 'asm-debug-all'

@@ -1601,6 +1601,39 @@ _TRAIN_SPEC = [
     ("harvest_1_log_plains", "TA_collect_natural"),
     ("harvest_1_log_forest", "TA_collect_natural"),
     ("harvest_1_log_taiga", "TA_collect_natural"),
+    ("harvest_1_apple_forest", "TA_collect_natural"),
+    ("harvest_1_reeds_swampland", "TA_collect_natural"),
+    ("harvest_8_apple_plains", "TA_collect_natural"),
+    ("harvest_8_apple_taiga", "TA_collect_natural"),
+    ("harvest_8_apple_jungle", "TA_collect_natural"),
+    ("harvest_8_reeds_plains", "TA_collect_natural"),
+    ("harvest_8_reeds_forest", "TA_collect_natural"),
+    ("harvest_1_planks_plains", "TB_craft_wood"),
+    ("harvest_1_planks_swampland", "TB_craft_wood"),
+    ("harvest_1_stick_plains", "TB_craft_wood"),
+    ("harvest_1_stick_swampland", "TB_craft_wood"),
+    ("harvest_1_crafting_table_jungle", "TB_craft_wood"),
+    ("harvest_1_crafting_table_taiga", "TB_craft_wood"),
+    ("harvest_1_crafting_table_swampland", "TB_craft_wood"),
+    ("harvest_1_chest_jungle", "TB_craft_wood"),
+    ("harvest_1_chest_taiga", "TB_craft_wood"),
+    ("harvest_1_chest_swampland", "TB_craft_wood"),
+    ("techtree_from_wood_to_stone_sword", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_pickaxe", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_axe", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_hoe", "TC_mine_stone"),
+    ("techtree_from_wood_to_stone_shovel", "TC_mine_stone"),
+    ("harvest_1_stone_button", "TC_mine_stone"),
+    ("harvest_1_stone_pressure_plate", "TC_mine_stone"),
+    ("harvest_1_stone_slab", "TC_mine_stone"),
+    ("harvest_1_furnace_with_crafting_table", "TC_mine_stone"),
+    ("harvest_8_cobblestone_with_wooden_pickaxe", "TC_mine_stone"),
+]
+
+_DEP25_SPEC = [
+    ("harvest_1_log_plains", "TA_collect_natural"),
+    ("harvest_1_log_forest", "TA_collect_natural"),
+    ("harvest_1_log_taiga", "TA_collect_natural"),
     ("harvest_1_planks_plains", "TB_craft_wood"),
     ("harvest_1_planks_swampland", "TB_craft_wood"),
     ("harvest_1_stick_plains", "TB_craft_wood"),
@@ -1673,7 +1706,9 @@ def _materialize(spec):
 TRAIN_TASKS = _materialize(_TRAIN_SPEC)
 TEST_TASKS = _materialize(_TEST_SPEC)
 
-assert len(TRAIN_TASKS) == 25, f"Expected 25 train tasks, got {len(TRAIN_TASKS)}"
+DEP25_TASKS = _materialize(_DEP25_SPEC)
+assert len({t["task_id"] for t in TRAIN_TASKS}) == 30
+assert len({t["task_id"] for t in TEST_TASKS}) == 30
 assert len(TEST_TASKS) == 30, f"Expected 30 test tasks, got {len(TEST_TASKS)}"
 assert not (
     {t["task_id"] for t in TRAIN_TASKS} & {t["task_id"] for t in TEST_TASKS}

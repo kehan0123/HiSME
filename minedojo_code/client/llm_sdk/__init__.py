@@ -1,8 +1,4 @@
-"""All OpenAI-SDK / OpenAI-compatible-gateway access lives in this package.
-
-Other modules should import the wrappers below instead of touching
-``openai.OpenAI`` directly. See README.md for the rationale.
-"""
+"""Model clients and token accounting."""
 from __future__ import annotations
 
 from .adapter import _SimpleLLM, create_llm

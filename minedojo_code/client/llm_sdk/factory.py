@@ -7,7 +7,7 @@ Usage:
     from minedojo_code.client.llm_sdk.factory import build_llm_client
     client = build_llm_client(
         api_key=os.environ["LLM_API_KEY"],
-        model=os.environ.get("OPENAI_MODEL", "claude-sonnet-4-6-thinking"),
+        model=os.environ.get("OPENAI_MODEL", "claude-sonnet-4-6"),
         base_url=os.environ.get("OPENAI_API_BASE", ""),
         temperature=0.0, timeout=240,
     )
@@ -43,6 +43,7 @@ def build_llm_client(
     AnthropicClient (different SDK + model name translation); everything
     else gets the OpenAI-compatible LLMClient (gateway).
     """
+    api_key = api_key or os.getenv("ANTHROPIC_API_KEY", "")
     if is_anthropic_native_key(api_key):
         # Anthropic native: ignore base_url (we always hit api.anthropic.com),
         # let AnthropicClient translate model name.
@@ -61,7 +62,7 @@ def build_llm_client(
     return LLMClient(
         api_key=api_key,
         model=model,
-        base_url=base_url,
+        base_url=base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1",
         temperature=temperature,
         timeout=timeout,
         max_retries=max_retries,

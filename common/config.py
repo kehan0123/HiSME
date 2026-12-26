@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-PROJECT_ROOT = Path(os.environ.get("TE_PROJECT_ROOT", Path(__file__).resolve().parents[1]))
+PROJECT_ROOT = Path(os.environ.get("TE_PROJECT_ROOT", Path.cwd())).resolve()
 RESULTS_DIR = Path(os.environ.get("TE_RESULTS_DIR", PROJECT_ROOT / "results"))
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 

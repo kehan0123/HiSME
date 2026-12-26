@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from bfcl.call_utils import (
@@ -29,7 +30,7 @@ class BFCLOfficialEnvironment:
         self.initial_config = copy.deepcopy(initial_config)
         self.involved_classes = list(involved_classes or [])
         self.task_id = task_id
-        self.model_stem = safe_model_stem(f"academic_runtime_{task_id}_{id(self)}")
+        self.model_stem = safe_model_stem(f"academic_runtime_{task_id}_{uuid.uuid4().hex}")
         self.available = self._load_backend()
 
     def _load_backend(self) -> bool:

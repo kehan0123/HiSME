@@ -860,6 +860,9 @@ def _aggregate(
     official_valid_count = sum(
         1 for run in runs if (run.get("metrics") or {}).get("official_valid") is True
     )
+    n_scored = sum(isinstance((run.get("metrics") or {}).get("official_valid"), bool) for run in runs)
+    # Missing verdicts (e.g. executor failures) must not shrink the denominator.
+    official_rate = round(official_valid_count / total_runs, 4) if total_runs and n_scored == total_runs else None
     score_sum = sum(float(run.get("score", 0.0)) for run in runs)
     correct_runs = [
         run
@@ -910,6 +913,8 @@ def _aggregate(
         "total_success": total_success,
         "success_rate": round(total_success / max(total_runs, 1), 4),
         "avg_score": round(avg_score, 4),
+        "avg_call_f1": round(avg_score, 4),
+        "avg_score_source": "call_f1",
         "avg_total_tokens": round(sum(total_tokens) / max(len(total_tokens), 1), 1),
         "avg_input_tokens": round(sum(input_tokens) / max(len(input_tokens), 1), 1),
         "avg_cache_input_tokens": round(sum(cache_input_tokens) / max(len(cache_input_tokens), 1), 1),
@@ -947,9 +952,11 @@ def _aggregate(
         "avg_call_precision": _avg_metric(runs, "call_precision"),
         "avg_turn_success_rate": _avg_metric(runs, "turn_success_rate"),
         "avg_relaxed_turn_success_rate": _avg_metric(runs, "relaxed_turn_success_rate"),
-        "official_valid_rate": _avg_bool_metric(runs, "official_valid"),
-        "official_avg_at_k": _avg_bool_metric(runs, "official_valid"),
-        "official_pass_at_k": _pass_bool_metric(details, "official_valid"),
+        "official_scored_runs": n_scored,
+        "official_missing_runs": total_runs - n_scored,
+        "official_valid_rate": official_rate,
+        "official_avg_at_k": official_rate,
+        "official_pass_at_k": _pass_bool_metric(details, "official_valid") if n_scored == total_runs else None,
         "call_error_summary": _call_error_summary(runs),
         "skill_stats": {
             "retrieved_counts": dict(sorted(retrieved_counts.items())),

@@ -1,37 +1,14 @@
-"""bundle_tester.py — paper §3.1.6 / Algo 4 Bundle Tester (MineDojo Lite).
+"""Check skill code, dependencies and recorded calls with mock arguments."""
 
-paper specifies a Bundle Tester that runs each bundle case under a
-"strict_contract_gate". MineDojo cannot replay env state, so we approximate
-with a three-layer check:
-
-  Layer 1 — syntax check     (ast.parse)
-  Layer 2 — load check       (exec skill + dependencies in fresh namespace)
-  Layer 3 — case execution   (positive: signature/contract; negative: run
-                              with mock controller for ≤ 2 s, must not raise)
-
-This is strictly weaker than env replay, but it catches:
-  * syntax errors introduced by Refiner
-  * ImportError from missing helpers
-  * skills that crash on the recorded inputs
-  * positive contracts where the function name disappeared after refine
-
-Public surface:
-
-    result = bundle_test_minedojo(skill, store)
-    # result.passed: bool
-    # result.failed_cases: List[BundleCase]
-    # result.failure_reasons: Dict[case_id, str]
-    # result.layer_results: Dict[str, ...]   (for diagnostics)
-"""
 from __future__ import annotations
 
 import ast
 import builtins
-import re
+import inspect
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Tuple
 from unittest.mock import MagicMock
 
 from minedojo_code.skill_evolving.skill_manager.skill_store import (
@@ -108,16 +85,18 @@ def bundle_test_minedojo(
     # the LLM produced something resembling `def <skill_name>(...): ...`).
     fn = namespace.get(skill.name)
     if not callable(fn):
-        # The skill code didn't expose a callable named after itself. Try to
-        # find the first function defined.
-        fn = _first_callable(skill.code, namespace)
-    if not callable(fn):
-        # Fall back to passing — Layer 1+2 already covered the most useful checks.
-        # (Treat layer 3 as N/A.)
-        result.passed = True
-        result.layer_results["layer3"] = "skipped: no callable identified"
+        result.load_ok = False
+        result.error = f"Missing callable {skill.name}"
         result.duration_s = time.time() - t0
         return result
+
+    if skill.test_code:
+        try:
+            exec(skill.test_code, namespace)
+        except Exception as exc:
+            result.error = f"Unit test failed: {type(exc).__name__}: {exc}"
+            result.duration_s = time.time() - t0
+            return result
 
     # ── Layer 3: case execution ─────────────────────────────────────────
     cases = list(skill.bundle.all_cases() if skill.bundle else [])
@@ -129,7 +108,7 @@ def bundle_test_minedojo(
         return result
 
     for case in cases:
-        ok, reason = _check_case(fn, case, namespace, timeout_s=case_timeout_s)
+        ok, reason = _check_case(fn, case, timeout_s=case_timeout_s)
         if ok:
             result.cases_passed += 1
         else:
@@ -155,6 +134,7 @@ def _load_skill_with_deps(
     namespace: Dict[str, Any] = {"__builtins__": builtins.__dict__.copy()}
     try:
         # collect deps via store.resolve_with_deps if available, else BFS.
+        skill.dependencies = store._detect_dependencies(skill)
         deps_iter = store.resolve_with_deps([skill])
     except Exception as exc:
         return namespace, f"dep resolution: {exc}"
@@ -169,190 +149,54 @@ def _load_skill_with_deps(
     return namespace, ""
 
 
-def _first_callable(code: str, namespace: Dict[str, Any]) -> Optional[Any]:
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            obj = namespace.get(node.name)
-            if callable(obj):
-                return obj
-    return None
-
-
-# ── Layer 3 helpers ─────────────────────────────────────────────────────────
-
-
-class _SkillTimeout(Exception):
-    pass
-
-
-def _check_case(
-    fn: Any,
-    case: BundleCase,
-    namespace: Dict[str, Any],
-    *,
-    timeout_s: float,
-) -> Tuple[bool, str]:
-    """Dispatch by polarity.
-
-    * positive: contract check — function exists, arg arity matches the
-      first turn's recorded call. We don't actually invoke; just verify the
-      function is structurally compatible.
-    * negative: run with mock controller; must complete (no exception, no
-      timeout) within ``timeout_s``.
-    * integration: run with mock controller (best-effort); soft pass if it
-      reaches return.
-    """
+def _check_case(fn: Any, case: BundleCase, *, timeout_s: float) -> Tuple[bool, str]:
+    """Check all recorded calls, including calls to a merged skill's former name."""
     polarity = (case.polarity or "").lower()
-    if polarity == "positive":
-        return _check_positive_contract(fn, case)
-    if polarity == "negative":
-        return _run_with_mock(fn, case, namespace, timeout_s=timeout_s,
-                              must_succeed=True)
-    if polarity == "integration":
-        return _run_with_mock(fn, case, namespace, timeout_s=timeout_s,
-                              must_succeed=False)
-    return True, "unknown polarity (treated as pass)"
-
-
-def _check_positive_contract(fn: Any, case: BundleCase) -> Tuple[bool, str]:
-    """Static contract check: the function with the same arity as the
-    recorded call is still defined."""
-    turns = case.fragment.get("turns") or []
-    if not turns:
-        return True, "no turns to check"
-    turn = turns[0]
-    code = str(turn.get("code") or "")
-    expected_call = _extract_first_call(code, target_name=getattr(fn, "__name__", ""))
-    if not expected_call:
-        # no call to verify against; pass
-        return True, "no call to verify"
-    expected_arity = expected_call["arity"]
-    actual_arity = _function_arity(fn)
-    if actual_arity is None:
-        return True, "could not determine actual arity"
-    # Allow extra defaults: if expected has fewer args than actual minimum, fail
-    min_required = actual_arity[0]
-    max_accepted = actual_arity[1]   # None means *args
-    n_given = expected_arity
-    if max_accepted is not None and n_given > max_accepted:
-        return False, f"arity mismatch: case calls with {n_given} args, fn accepts at most {max_accepted}"
-    if n_given < min_required:
-        return False, f"arity mismatch: case calls with {n_given} args, fn requires at least {min_required}"
-    return True, ""
-
-
-def _extract_first_call(code: str, *, target_name: str) -> Optional[Dict[str, Any]]:
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func_name = ""
-            if isinstance(node.func, ast.Name):
-                func_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                func_name = node.func.attr
-            if func_name == target_name:
-                return {
-                    "arity": len(node.args) + len(node.keywords),
-                    "n_positional": len(node.args),
-                    "n_keyword": len(node.keywords),
-                }
-    return None
-
-
-def _function_arity(fn: Any) -> Optional[Tuple[int, Optional[int]]]:
-    """Return (min_required, max_accepted) where max_accepted is None if *args."""
-    try:
-        import inspect
-        sig = inspect.signature(fn)
-    except Exception:
-        return None
-    params = list(sig.parameters.values())
-    min_required = 0
-    max_accepted: Optional[int] = 0
-    for p in params:
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
-            if p.default is p.empty:
-                min_required += 1
-            if max_accepted is not None:
-                max_accepted += 1
-        elif p.kind == p.VAR_POSITIONAL:
-            max_accepted = None
-        elif p.kind in (p.KEYWORD_ONLY, p.VAR_KEYWORD):
-            # keyword-only or **kwargs — caller can always supply
-            if max_accepted is not None:
-                max_accepted += 1
-    return (min_required, max_accepted)
-
-
-def _run_with_mock(
-    fn: Any,
-    case: BundleCase,
-    namespace: Dict[str, Any],
-    *,
-    timeout_s: float,
-    must_succeed: bool,
-) -> Tuple[bool, str]:
-    """Run ``fn`` with a MagicMock controller in a background thread, capped
-    by ``timeout_s``.
-
-    The mock controller silently swallows attribute access and method calls,
-    returning more mocks. Anything the skill code does to ``controller`` will
-    "succeed" in a stub sense — what we're actually testing is whether the
-    code itself reaches a clean return without raising.
-
-    NB: a thread that hangs cannot be force-killed in CPython. We treat
-    timeout as a soft fail (must_succeed=True) or pass (negative=integration);
-    a leaked daemon thread is preferable to a pickle/spawn nightmare.
-    """
-    turns = case.fragment.get("turns") or []
-    if not turns:
-        return True, "no turns"
-    code = str(turns[0].get("code") or "")
-    call = _extract_first_call(code, target_name=getattr(fn, "__name__", ""))
-    if call is None:
-        return True, "no concrete call to replay"
-
-    arity = _function_arity(fn) or (0, 0)
-    n_args = max(call["arity"], arity[0])
-    args = [MagicMock(name=f"arg{i}") for i in range(n_args)]
-    kwargs: Dict[str, Any] = {}
-
-    state: Dict[str, Any] = {"ok": False, "msg": "no result"}
-
-    def _runner():
+    if polarity not in {"positive", "negative", "integration"}:
+        return False, "unknown polarity"
+    target = case.fragment.get("source_callable") or fn.__name__
+    signature = inspect.signature(fn)
+    calls = []
+    for turn in case.fragment.get("turns") or []:
         try:
+            tree = ast.parse(str(turn.get("code") or ""))
+        except SyntaxError:
+            # Trace fragments can be incomplete programs.
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name != target:
+                continue
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            ):
+                return False, f"cannot validate unpacked arguments to {target}"
+            args = [MagicMock() for _ in node.args]
+            kwargs = {kw.arg: MagicMock() for kw in node.keywords}
             try:
-                fn(*args, **kwargs)
-            except Exception as exc:
-                state["ok"] = False
-                state["msg"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-                return
-            state["ok"] = True
-            state["msg"] = "ok"
-        except BaseException as exc:
-            state["ok"] = False
-            state["msg"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                signature.bind(*args, **kwargs)
+            except TypeError as exc:
+                return False, f"incompatible call to {target}: {exc}"
+            calls.append((args, kwargs))
 
-    th = threading.Thread(target=_runner, name=f"bundletest_{getattr(fn,'__name__','?')}", daemon=True)
-    th.start()
-    th.join(timeout=timeout_s)
-    if th.is_alive():
-        # Cannot kill; just report timeout. Thread leaks as daemon.
-        if must_succeed:
-            return False, f"timeout (>{timeout_s}s) — likely infinite loop"
-        return True, f"timeout (>{timeout_s}s, allowed for integration)"
-
-    ok = bool(state.get("ok"))
-    msg = str(state.get("msg") or "")
-    if ok:
+    # Extraction evidence can predate the very first call of the new skill.
+    # In that case only load and unit checks are available.
+    if not calls or polarity == "positive":
         return True, ""
-    if must_succeed:
-        return False, msg
-    return True, f"non-fatal: {msg}"
+    errors = []
+
+    def run_calls():
+        try:
+            for args, kwargs in calls:
+                fn(*args, **kwargs)
+        except BaseException as exc:
+            errors.append(f"{type(exc).__name__}: {str(exc)[:300]}")
+
+    worker = threading.Thread(target=run_calls, daemon=True)
+    worker.start()
+    worker.join(timeout=timeout_s)
+    if worker.is_alive():
+        return False, f"timeout (>{timeout_s}s)"
+    return (False, errors[0]) if errors else (True, "")

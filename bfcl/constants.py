@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-BFCL_OFFICIAL_UNPACK = Path(os.environ.get("BFCL_OFFICIAL_UNPACK", "/tmp/bfcl_pkg/unpack"))
+BFCL_OFFICIAL_UNPACK = Path(os.environ.get("BFCL_OFFICIAL_UNPACK", Path.cwd() / "data" / "bfcl")).resolve()
 DATASET_URL = (
     "https://huggingface.co/datasets/gorilla-llm/"
     "Berkeley-Function-Calling-Leaderboard/raw/main/BFCL_v3_multi_turn_base.json"
@@ -47,7 +47,7 @@ CLASS_DOC_FILES = {
 
 BFCL_CLASS_FILE_BY_DOC = {file: cls for cls, files in CLASS_DOC_FILES.items() for file in files}
 
-BFCL_SYSTEM = """You are running a BFCL-v3 multi-turn function-calling task.
+BFCL_SYSTEM = """You are running a BFCL multi-turn function-calling task.
 
 Use the provided tools directly. Do not write Python code. For each user turn,
 call the minimal sequence of tools needed to update the environment or retrieve

@@ -327,7 +327,7 @@ def create_llm(
     ).strip()
     model = os.environ.get(
         "SKILL_EXTRACT_MODEL",
-        os.environ.get("OPENAI_MODEL", "z-ai/glm-4.7"),
+        os.environ.get("OPENAI_MODEL", "claude-sonnet-4-6"),
     ).strip()
     if not api_key or not base_url:
         raise RuntimeError(

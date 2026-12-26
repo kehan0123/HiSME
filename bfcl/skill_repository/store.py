@@ -72,7 +72,7 @@ class HybridEmbeddingRetrievalBackend(RetrievalBackend):
 
     This is intentionally an in-memory, small-store implementation. It shares
     the same embedding model as overlap/refactor but uses a separate skill text
-    projection and cache. For the current 50/50 setting the full scan is cheaper
+    projection and cache. For the 150/50 setting the full scan is cheaper
     and easier to audit than introducing ANN infrastructure.
     """
 
@@ -219,13 +219,7 @@ class ArtifactStore:
         self._artifacts[artifact.name] = artifact
 
     def add_pending(self, artifact: SkillArtifact) -> None:
-        """Add a prior-extracted candidate without enabling retrieval.
-
-        Pending artifacts are the implementation of the paper algorithm's
-        forward-prior extraction stage: they remain visible to repository
-        maintenance and overlap/refactor, but are not injected into executor
-        prompts until posterior evidence promotes them.
-        """
+        """Store a candidate for maintenance without enabling retrieval."""
 
         artifact = _coerce_artifact(artifact)
         existing = self._artifacts.get(artifact.name)

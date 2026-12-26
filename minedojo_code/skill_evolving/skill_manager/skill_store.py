@@ -1,31 +1,4 @@
-"""
-skill_store.py — In-memory skill library with version control, dependency
-tracking, lazy-update support, and **paper §3 alignment** (status machine,
-reuse counters, bundle, lineage).
-
-Skills come in two kinds:
-  - kind="code": a reusable Python helper function (can be exec'd, tested, composed)
-  - kind="note": free-form textual experience (workflow, checklist, lesson learned,
-    naming convention, hard constants, etc.)
-
-Both kinds share the same dataclass, the same JSON persistence, and the same
-TF-IDF retrieval. The only behavioral difference is that the tester skips
-kind="note" entries and dependency detection only applies to kind="code".
-
-Key mechanisms:
-  - Version control: every update pushes the old version to `history`
-  - Skill composition: code skills can call each other; `dependencies` is auto-detected via AST
-  - Lazy update: when a code skill is updated, all dependents are marked `stale`
-  - Persistence: JSON-based, backward compatible with v1 and v2 formats
-
-paper §3 alignment additions (v4):
-  - status: pending | active | disabled | archived  (paper §3.1.2)
-  - used / helpful / harmful counters (paper §3.1.5 credit accumulation)
-  - bundle: positive / negative / integration cases (paper §3.1.5, §3.1.7)
-  - lineage / source metadata (paper §3.1.7)
-  - candidate_group_id / competition_status (paper §3.1.5 candidate
-    competition; not used in Tier A but kept on the schema)
-"""
+"""Store versioned skills, dependencies, evidence and workflows."""
 from __future__ import annotations
 
 import ast
@@ -40,7 +13,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 
-# ── Skill status (paper §3.1.2) ───────────────────────────────────────────────
 
 STATUS_PENDING = "pending"
 STATUS_ACTIVE = "active"
@@ -54,13 +26,7 @@ ALL_STATUSES = {STATUS_PENDING, STATUS_ACTIVE, STATUS_DISABLED, STATUS_ARCHIVED}
 
 @dataclass
 class BundleCase:
-    """A focused regression case for a skill (paper §3.1.5 / Algo 3).
-
-    `fragment` is a serialized projection of the source trace's relevant
-    rounds — for MineDojo we cannot replay the env, so the fragment is just
-    structured evidence (code, observation excerpt, error string), used by
-    the lite Bundle Tester (mock-controller execution + contract checks).
-    """
+    """A trace fragment used to check a skill revision."""
     case_id: str
     polarity: str            # "positive" | "negative" | "integration"
     fragment: Dict[str, Any] = field(default_factory=dict)
@@ -73,7 +39,7 @@ class BundleCase:
 
 @dataclass
 class SkillBundle:
-    """A bounded set of regression cases per skill (paper §3.1.7)."""
+    """Positive, negative and integration cases for one skill."""
     positive_cases: List[BundleCase] = field(default_factory=list)
     negative_cases: List[BundleCase] = field(default_factory=list)
     integration_cases: List[BundleCase] = field(default_factory=list)
@@ -99,22 +65,7 @@ class SkillVersion:
 
 @dataclass
 class Skill:
-    """A reusable skill — either executable code or textual experience.
-
-    Status machine (paper §3.1.2):
-
-        ┌─────────┐  promote  ┌────────┐  disable  ┌──────────┐
-        │ pending │ ────────▶ │ active │ ────────▶ │ disabled │
-        └─────────┘           └────────┘           └──────────┘
-             │
-             │ revoke (no promotion within max_age)
-             ▼
-          (deleted)
-
-    `archived` is used for skills explicitly retired via maintenance UI;
-    `disabled` is a sticky state set by macro credit filter or refiner
-    decision.
-    """
+    """A reusable code helper or note."""
     name: str
     description: str
     code: str                       # kind=code → function source; kind=note → free text
@@ -133,26 +84,25 @@ class Skill:
     # ── v3 additions (parity with skill_evolving/reference) ────────────────
     test_queries: List[Any] = field(default_factory=list)   # optional [(args, expected), ...]
     embedding: Optional[List[float]] = field(default=None, repr=False)  # optional dense vector
-    # ── v4 paper §3 alignment ─────────────────────────────────────────────
     status: str = STATUS_ACTIVE     # pending | active | disabled | archived
-    # reuse counters (paper §3.1.5 credit accumulation)
-    used_count: int = 0             # # verifies that retrieved this skill (per-task)
-    helpful_count: int = 0          # of those, where verify_success == True
-    harmful_count: int = 0          # of those, where verify_success == False
-    # lineage / source bookkeeping (paper §3.1.7)
+    source_role: str = "extractor"
+    exposure_count: int = 0
+    used_count: int = 0
+    helpful_count: int = 0
+    harmful_count: int = 0
+    neutral_count: int = 0
+    uncertain_count: int = 0
+    last_gate: str = ""
+    relations: List[Dict[str, Any]] = field(default_factory=list)
     extracted_at_round: int = -1
     last_used_round: int = -1
     promoted_at_round: int = -1
     source_task_id: str = ""
     source_segments: List[str] = field(default_factory=list)
-    # bundle of regression cases (paper §3.1.5 / §3.1.7)
     bundle: SkillBundle = field(default_factory=SkillBundle)
-    # refinement history (paper §3.1.6 Algo 4)
     refinement_history: List[Dict] = field(default_factory=list)
-    # candidate competition (paper §3.1.5; not used in Tier A but on schema)
     candidate_group_id: str = ""
     competition_status: str = ""    # "" | "trial" | "winner" | "loser"
-    # retrieval guard for strong-harm fallback (paper Refiner fallback)
     retrieval_guard: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -176,6 +126,11 @@ class Skill:
             return False
         prev = self.history.pop()
         # Save current as a "rolled-forward" snapshot (don't push to history)
+        if "snapshot" in prev:
+            restored = _skill_from_dict(prev["snapshot"])
+            restored.history = self.history
+            self.__dict__.update(restored.__dict__)
+            return True
         self.version = prev["version"]
         self.code = prev["code"]
         self.description = prev["description"]
@@ -203,8 +158,7 @@ class WorkflowRecord:
 # ── Skill Store ───────────────────────────────────────────────────────────────
 
 class SkillStore:
-    """Skill library with TF-IDF retrieval, version control, dependency tracking,
-    and paper §3 status machine + reuse counters."""
+    """A versioned skill library with JSON persistence."""
 
     def __init__(self) -> None:
         self._skills: Dict[str, Skill] = {}
@@ -212,15 +166,7 @@ class SkillStore:
 
     # ── CRUD ──────────────────────────────────────────────────────────────
     def add(self, skill: Skill) -> None:
-        """Add or update a skill (existing semantics preserved).
-
-        On update: pushes old version to history, bumps version, re-detects
-        dependencies, marks dependents stale.
-
-        NOTE: this is the legacy entry point. `add_pending` is the
-        paper §3.1.7 way to introduce new skills; only Tier-A bypass /
-        macro-refactor-promotion paths should call `add` directly.
-        """
+        """Add or update a skill and track dependencies."""
         existing = self._skills.get(skill.name)
         if existing:
             # Push old version to history
@@ -244,13 +190,35 @@ class SkillStore:
             skill.dependencies = self._detect_dependencies(skill)
             self._skills[skill.name] = skill
 
-    def add_pending(self, skill: Skill) -> None:
-        """Add a freshly-extracted skill in `pending` status (paper §3.1.7).
+    def commit_revision(self, candidate: Skill, *, role: str) -> None:
+        """Publish a gated revision. Parent evidence stays with its own version."""
+        parent = self._skills[candidate.name]
+        if parent is candidate:
+            raise ValueError("A revision must be staged separately from its parent")
+        snapshot = asdict(parent)
+        snapshot.pop("history")
+        candidate.history = [*parent.history, {
+            "version": parent.version, "code": parent.code, "description": parent.description,
+            "snapshot": snapshot, "timestamp": time.time(),
+        }]
+        candidate.version = parent.version + 1
+        candidate.source_role = role
+        candidate.usage_count = candidate.success_count = 0
+        candidate.exposure_count = candidate.used_count = 0
+        candidate.helpful_count = candidate.harmful_count = 0
+        candidate.neutral_count = candidate.uncertain_count = 0
+        candidate.last_used_round = candidate.promoted_at_round = -1
+        candidate.embedding = None
+        candidate.stale = False
+        candidate.last_gate = "passed"
+        self.replace(candidate)
+        self._mark_dependents_stale(candidate.name)
 
-        Pending skills are invisible to the retriever and only become visible
-        when promoted. If `name` already exists this is a no-op (the existing
-        skill keeps its current status).
-        """
+    def add_relation(self, name: str, **relation: Any) -> None:
+        self._skills[name].relations.append(relation)
+
+    def add_pending(self, skill: Skill) -> None:
+        """Insert a pending skill only if its name is unused."""
         if skill.name in self._skills:
             return
         skill.status = STATUS_PENDING
@@ -280,7 +248,6 @@ class SkillStore:
     def __len__(self) -> int:
         return len(self._skills)
 
-    # ── Status machine (paper §3.1.2) ─────────────────────────────────────
 
     def active_skills(self) -> List[Skill]:
         return [s for s in self._skills.values() if s.status == STATUS_ACTIVE]
@@ -292,7 +259,7 @@ class SkillStore:
         return [s for s in self._skills.values() if s.status == STATUS_DISABLED]
 
     def active_and_pending(self) -> List[Skill]:
-        """For graph G's node enumeration (paper §3.1.2)."""
+        """Return the active and pending skills for the overlap graph."""
         return [
             s for s in self._skills.values()
             if s.status in {STATUS_ACTIVE, STATUS_PENDING}
@@ -305,7 +272,7 @@ class SkillStore:
         reason: str = "",
         round_idx: int = -1,
     ) -> bool:
-        """Pending → Active (paper §3.1.7)."""
+        """Promote a pending skill to active status."""
         sk = self._skills.get(name)
         if sk is None or sk.status != STATUS_PENDING:
             return False
@@ -353,8 +320,7 @@ class SkillStore:
         current_round: int,
         max_age: int,
     ) -> List[str]:
-        """Drop pending skills that have not been promoted within `max_age`
-        rounds since extraction. Returns the names dropped (paper §3.1.8)."""
+        """Remove pending skills older than the configured limit."""
         revoked: List[str] = []
         for name, sk in list(self._skills.items()):
             if sk.status != STATUS_PENDING:
@@ -365,40 +331,27 @@ class SkillStore:
                 revoked.append(name)
         return revoked
 
-    # ── Credit accumulation (paper §3.1.5) ────────────────────────────────
 
     def credit_increment(
         self,
         name: str,
         *,
-        helpful: bool,
+        judgment: str,
+        used: bool,
         round_idx: int,
-    ) -> Optional[Dict[str, int]]:
-        """Atomically bump (used_count, helpful_count or harmful_count,
-        last_used_round). Returns the post-increment counters, or None if
-        name unknown.
-
-        One skill is counted *once per task*, regardless of how many agent
-        rounds retrieved it — caller is responsible for de-duplication
-        across rounds within a single task.
-        """
-        sk = self._skills.get(name)
-        if sk is None:
-            return None
-        sk.used_count += 1
-        if helpful:
-            sk.helpful_count += 1
-        else:
-            sk.harmful_count += 1
-        if round_idx >= 0:
+    ) -> None:
+        """Record one judgment per exposed skill, independently of overall success."""
+        sk = self.get(name)
+        if sk is None or sk.status not in {STATUS_ACTIVE, STATUS_PENDING}:
+            return
+        sk.exposure_count += 1
+        if used:
+            sk.used_count += 1
             sk.last_used_round = round_idx
-        return {
-            "used": sk.used_count,
-            "helpful": sk.helpful_count,
-            "harmful": sk.harmful_count,
-        }
-
-    # ── Dependency management ─────────────────────────────────────────────
+        if judgment not in {"helpful", "harmful", "neutral", "uncertain"}:
+            judgment = "uncertain"
+        field_name = f"{judgment}_count"
+        setattr(sk, field_name, getattr(sk, field_name) + 1)
 
     def _detect_dependencies(self, skill: Skill) -> List[str]:
         """Find calls to other skills in the store.
@@ -475,8 +428,7 @@ class SkillStore:
             sk.stale = False
 
     def neighbors(self, name: str) -> List[Skill]:
-        """Return skills that this skill depends on AND skills that depend on
-        it (paper §3.1.6 dependency_neighborhood for Refiner)."""
+        """Return direct dependencies and dependents."""
         sk = self._skills.get(name)
         if sk is None:
             return []
@@ -546,12 +498,7 @@ class SkillStore:
         *,
         candidates: Optional[List[Skill]] = None,
     ) -> List[Skill]:
-        """Return most relevant skills for *query* using bag-of-words cosine.
-
-        If *candidates* is None, search over **active** skills only (paper
-        §3.1.4). Pass `candidates=self.skills` to search the whole store
-        (debug only).
-        """
+        """Rank the specified candidates by lexical similarity, using active skills by default."""
         pool = candidates if candidates is not None else self.active_skills()
         if not pool:
             return []
@@ -564,13 +511,11 @@ class SkillStore:
                 " ".join(skill.source_problems)
             )
             doc_tokens = _tokenize(doc_text)
-            sim = _cosine(query_tokens, doc_tokens)
+            sim = _cosine(query_tokens, doc_tokens) * (0.9 if skill.status == STATUS_PENDING else 1.0)
             scored.append((sim, skill))
 
         scored.sort(key=lambda t: t[0], reverse=True)
-        if len(pool) <= top_k:
-            return [s for _, s in scored]
-        return [s for _, s in scored[:top_k] if _ > 0.0]
+        return [s for score, s in scored[:top_k] if score > 0.0]
 
     # ── Workflow records ──────────────────────────────────────────────────
 
@@ -653,7 +598,10 @@ class SkillStore:
             "skills": skill_dicts,
             "workflow_records": [asdict(r) for r in self._workflow_records],
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+        temp.replace(path)
 
     @classmethod
     def load(cls, path: Path) -> "SkillStore":
@@ -674,11 +622,11 @@ class SkillStore:
             if isinstance(raw, list):
                 skill_items: List[Dict[str, Any]] = raw
                 workflow_items: List[Dict[str, Any]] = []
-            elif isinstance(raw, dict):
-                skill_items = list(raw.get("skills", []))
+            elif isinstance(raw, dict) and isinstance(raw.get("skills"), list):
+                skill_items = list(raw["skills"])
                 workflow_items = list(raw.get("workflow_records", []))
             else:
-                skill_items, workflow_items = [], []
+                raise ValueError(f"Invalid skill store: {path}")
 
             for d in skill_items:
                 store._skills[d["name"]] = _skill_from_dict(d)
@@ -748,7 +696,7 @@ def _skill_from_dict(d: Dict[str, Any]) -> Skill:
     fields = {k: v for k, v in d.items() if k in Skill.__dataclass_fields__}
     fields.setdefault("status", STATUS_ACTIVE)
     if fields["status"] not in ALL_STATUSES:
-        fields["status"] = STATUS_ACTIVE
+        fields["status"] = STATUS_DISABLED
     # bundle is a nested dict on disk
     bundle_payload = fields.get("bundle")
     if isinstance(bundle_payload, dict):

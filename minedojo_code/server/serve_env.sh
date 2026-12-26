@@ -14,7 +14,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 Usage: ./serve_env.sh
 
 Environment variables:
-  ENV_SERVER_BIND_HOST      default 0.0.0.0
+  ENV_SERVER_BIND_HOST      default 127.0.0.1
   ENV_SERVER_PORT           default 10000
   ENV_TASK_ID               default harvest_1_planks_plains
   ENV_SERVER_MAX_ENVS       default 3
@@ -25,7 +25,7 @@ EOF
 fi
 
 export ENV_TASK_ID="${ENV_TASK_ID:-harvest_1_planks_plains}"
-export ENV_SERVER_BIND_HOST="${ENV_SERVER_BIND_HOST:-0.0.0.0}"
+export ENV_SERVER_BIND_HOST="${ENV_SERVER_BIND_HOST:-127.0.0.1}"
 export ENV_SERVER_PORT="${ENV_SERVER_PORT:-10000}"
 export ENV_IMAGE_HEIGHT="${ENV_IMAGE_HEIGHT:-160}"
 export ENV_IMAGE_WIDTH="${ENV_IMAGE_WIDTH:-256}"

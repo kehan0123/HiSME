@@ -83,9 +83,11 @@ def build_curated_related_task_manifest(
     cache_dir: Path,
     split_seed: int = 42,
     data_source: str = "bfcl_eval_bundle",
-    n_train: int = 50,
+    n_train: int = 150,
     n_test: int = 50,
 ) -> Dict[str, Any]:
+    if min(n_train, n_test) < 0:
+        raise ValueError("Split sizes must be non-negative")
     tasks, _ = load_bfcl_tasks(
         cache_dir=cache_dir,
         split_seed=split_seed,
@@ -127,12 +129,13 @@ def build_curated_related_task_manifest(
     )
     selected = rows[: n_train + n_test]
     selected_ids = {row["task_id"] for row in selected}
-    assert len(selected_ids) == len(selected), "curated manifest selected duplicate task ids"
+    if len(selected_ids) != n_train + n_test:
+        raise ValueError(f"Need {n_train + n_test} distinct tasks, found {len(selected_ids)}")
     train_rows = copy.deepcopy(selected[:n_train])
     test_rows = copy.deepcopy(selected[n_train : n_train + n_test])
     return {
         "manifest_version": 1,
-        "benchmark": "bfcl_v3",
+        "benchmark": "bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3",
         "selection_method": {
             "type": "deterministic_relatedness_ranking",
             "description": (
@@ -157,7 +160,7 @@ def build_curated_related_task_manifest(
 def validate_curated_manifest(
     manifest: Dict[str, Any],
     *,
-    expected_train: int | None = 50,
+    expected_train: int | None = 150,
     expected_test: int | None = 50,
     require_task_rows: bool = True,
 ) -> Dict[str, Any]:
@@ -167,7 +170,11 @@ def validate_curated_manifest(
     rows = list(manifest.get("train_tasks", []) or []) + list(manifest.get("test_tasks", []) or [])
     by_id = {str(row.get("task_id") or ""): row for row in rows}
     missing_rows = [task_id for task_id in train_ids + test_ids if task_id not in by_id]
-    size_ok = True
+    unique = len(set(train_ids)) == len(train_ids) and len(set(test_ids)) == len(test_ids)
+    size_ok = all(
+        isinstance(item, str) and item == item.strip() and bool(item)
+        for key in ("train_task_ids", "test_task_ids") for item in manifest.get(key, [])
+    )
     if expected_train is not None:
         size_ok = size_ok and len(train_ids) == expected_train
     if expected_test is not None:
@@ -184,7 +191,7 @@ def validate_curated_manifest(
         "expected_train": expected_train,
         "expected_test": expected_test,
         "require_task_rows": require_task_rows,
-        "ok": size_ok and not overlap and (not require_task_rows or not missing_rows),
+        "ok": size_ok and unique and not overlap and (not require_task_rows or not missing_rows),
     }
 
 
@@ -194,7 +201,7 @@ def load_or_build_curated_manifest(
     cache_dir: Path,
     split_seed: int = 42,
     data_source: str = "bfcl_eval_bundle",
-    expected_train: int | None = 50,
+    expected_train: int | None = 150,
     expected_test: int | None = 50,
     require_task_rows: bool = True,
 ) -> Dict[str, Any]:
@@ -205,11 +212,14 @@ def load_or_build_curated_manifest(
             cache_dir=cache_dir,
             split_seed=split_seed,
             data_source=data_source,
-            n_train=expected_train if expected_train is not None else 50,
+            n_train=expected_train if expected_train is not None else 150,
             n_test=expected_test if expected_test is not None else 50,
         )
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+    source = (manifest.get("selection_method") or {}).get("data_source")
+    if source and source != data_source:
+        raise ValueError(f"Manifest source {source} differs from {data_source}")
     validation = validate_curated_manifest(
         manifest,
         expected_train=expected_train,

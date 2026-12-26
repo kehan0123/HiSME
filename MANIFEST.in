@@ -1,0 +1,4 @@
+include CITATION.cff
+include bfcl/README.md
+recursive-include runtime *.md *.patch *.py LICENSE-MineDojo
+recursive-include tests *.py

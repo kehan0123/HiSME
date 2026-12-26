@@ -33,7 +33,7 @@ def load_bfcl_tasks(
     refresh: bool = False,
     data_source: str = "hf_v3",
 ) -> Tuple[List[BenchmarkTask], List[BenchmarkTask]]:
-    """Load BFCL-v3 multi-turn base and return deterministic train/test split."""
+    """Load BFCL-v4 (bundle) or BFCL-v3 (HF) multi-turn base and return deterministic train/test split."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     if data_source == "bfcl_eval_bundle":
         if not BFCL_BUNDLE_DATASET.exists() or not BFCL_BUNDLE_ANSWER.exists():
@@ -62,9 +62,11 @@ def load_bfcl_tasks(
     tasks: List[BenchmarkTask] = []
     for item in _read_jsonl(dataset_path):
         task_id = item["id"]
+        if task_id not in answers:
+            raise ValueError(f"Missing BFCL reference calls for {task_id}")
         tasks.append(
             BenchmarkTask(
-                benchmark="bfcl_v3",
+                benchmark="bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3",
                 task_id=task_id,
                 question=item["question"],
                 expected=answers.get(task_id, []),

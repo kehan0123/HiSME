@@ -1,15 +1,4 @@
-"""Canonical BFCL 50-task multi-round experiment driver.
-
-This module adds a paper-oriented experiment layer on top of the existing
-BFCL runner and maintenance pipeline. It preserves the underlying BFCL
-executor/adapter, but standardizes:
-
-- a deterministic curated BFCL 50/50 manifest,
-- multi-round train rollout with per-task online extraction,
-- segment embedding / vector index bookkeeping,
-- round snapshots + held-out baseline/evolve comparison artifacts,
-- analysis tables and case-study candidate mining.
-"""
+"""Run BFCL training, evaluation and result analysis."""
 from __future__ import annotations
 
 import argparse
@@ -573,11 +562,26 @@ def _credit_event_records(
     return rows
 
 
+def _current_version_events(store, events):
+    return [event for event in events
+            if (artifact := store.get(event.get("skill_name"))) is not None
+            and event.get("credit_version", artifact.version) == artifact.version]
+
+
+def _record_versioned_events(store, events, recent):
+    for event in recent:
+        artifact = store.get(event.get("skill_name"))
+        if artifact:
+            event.setdefault("credit_version", artifact.version)
+            events.append(event)
+
+
 def _apply_credit_case_evidence(
     *,
     store: ArtifactStore,
     credit_events: Sequence[Dict[str, Any]],
 ) -> None:
+    credit_events = _current_version_events(store, credit_events)
     touched_names = {
         str(event.get("skill_name") or "").strip()
         for event in credit_events
@@ -930,8 +934,7 @@ def _apply_skill_credit_filter(
             and (negative_margin >= threshold or cross_domain_harmful_count > 0)
         )
         should_disable = (
-            negative_margin >= threshold
-            and harmful_count >= threshold
+            harmful_count >= threshold
             and not protected_by_positive_credit
         )
         if not filter_enabled:
@@ -955,12 +958,12 @@ def _apply_skill_credit_filter(
         if should_disable:
             artifact.status = "disabled"
             artifact.metadata["disabled"] = True
-            artifact.metadata["disabled_reason"] = "credit_assignment_negative_margin"
+            artifact.metadata["disabled_reason"] = "credit_assignment_harmful_threshold"
             artifact.metadata["credit_filter_threshold"] = threshold
             artifact.metadata["credit_harmful_task_ids"] = list(row.get("harmful_task_ids") or [])
             artifact.metadata["credit_negative_margin"] = negative_margin
         elif should_refine_scope:
-            if artifact.metadata.get("disabled_reason") == "credit_assignment_negative_margin":
+            if artifact.metadata.get("disabled_reason") == "credit_assignment_harmful_threshold":
                 artifact.status = "active"
                 artifact.metadata.pop("disabled", None)
                 artifact.metadata.pop("disabled_reason", None)
@@ -982,7 +985,7 @@ def _apply_skill_credit_filter(
             "threshold": threshold,
             "disabled_after": bool(artifact.is_disabled()),
             "action": "disabled" if should_disable else "protected_refine_scope" if should_refine_scope else "kept",
-            "reason": "credit_assignment_negative_margin" if should_disable else "positive_credit_protected_cross_domain_harm" if should_refine_scope else "below_disable_threshold",
+            "reason": "credit_assignment_harmful_threshold" if should_disable else "positive_credit_protected_cross_domain_harm" if should_refine_scope else "below_disable_threshold",
         }
         decisions.append(decision)
     decisions.sort(
@@ -1244,6 +1247,8 @@ def _pending_skill_summary(store: ArtifactStore) -> Dict[str, Any]:
 
 def _source_role_for_candidate_group(row: Dict[str, Any]) -> str:
     raw = str(row.get("source_role") or row.get("group_source_role") or row.get("candidate_group_source_role") or "").strip().lower()
+    if raw == "refiner":
+        return "refiner_revision"
     if raw in {"extractor", "refactorer", "refiner_revision"}:
         return raw
     group_id = str(row.get("candidate_group_id") or "")
@@ -1273,7 +1278,7 @@ def _sample_replay_rows_for_role(
         probability = (
             float(extractor_refiner_probability)
             if extractor_refiner_probability is not None
-            else max(0.0, min(1.0, _env_float("BFCL_TRL_EXTRACTOR_REFINER_REPLAY_PROB", 0.5)))
+            else max(0.0, min(1.0, _env_float("BFCL_TRL_EXTRACTOR_REFINER_REPLAY_PROB", 0.0)))
         )
         if probability > 0.0:
             seed_text = f"{round_index if round_index is not None else 0}:{macro_index if macro_index is not None else 0}:extractor_refiner_replay"
@@ -2172,12 +2177,7 @@ def _current_round_online_refactors_path(checkpoint_path: Path | None) -> Path |
 
 
 def _online_refactor_budget_from_env() -> int:
-    """Online refactor is deprecated for the paper_new mainline.
-
-    Refactor remains a round-end/posterior maintenance step. Keeping a stable
-    zero budget preserves old checkpoint/result field compatibility without
-    allowing per-task online LLM refactor to silently re-enter experiments.
-    """
+    """Keep the checkpoint budget at zero for per-task refactoring."""
 
     return 0
 
@@ -2474,9 +2474,11 @@ def _checkpoint_payload(
     replay_buffer: Dict[str, List[Dict[str, Any]]] | None = None,
     completed_round_states: Sequence[Dict[str, Any]] | None = None,
     manifest: Dict[str, Any] | None = None,
+    run_config: Dict[str, Any],
 ) -> Dict[str, Any]:
     return {
-        "checkpoint_version": 1,
+        "checkpoint_version": 2,
+        "run_config": run_config,
         "tag": tag,
         "rounds_total": rounds,
         "next_round_index": next_round_index,
@@ -2504,8 +2506,12 @@ def _checkpoint_payload(
 def _write_json(path: Path | None, payload: Dict[str, Any]) -> None:
     if path is None:
         return
+    from tempfile import NamedTemporaryFile
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    with NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as out:
+        json.dump(payload, out, ensure_ascii=False, indent=2)
+    Path(out.name).replace(path)
 
 
 def _write_bfcl_macro_skill_snapshot(
@@ -2526,7 +2532,7 @@ def _write_bfcl_macro_skill_snapshot(
     meta_path = snapshot_dir / f"{prefix}_meta.json"
     store.save(skills_path)
     meta = {
-        "benchmark": "bfcl_v3_related",
+        "benchmark": "bfcl_related",
         "tag": tag,
         "round_index": round_index,
         "window_index": window_index,
@@ -2557,13 +2563,7 @@ def _remove_file(path: Path | None) -> None:
 
 
 def _default_output_path(mode: str, tag: str) -> Path:
-    if mode == "baseline":
-        return RESULTS_DIR / f"bfcl_related50_50_{tag}_baseline.json"
-    if mode == "evolve":
-        return RESULTS_DIR / f"bfcl_related50_50_{tag}_evolve.json"
-    if mode == "analyze":
-        return RESULTS_DIR / f"bfcl_related50_50_{tag}_analysis.json"
-    return RESULTS_DIR / f"bfcl_related50_50_{tag}_{mode}.json"
+    return RESULTS_DIR / f"bfcl_{tag}_{mode}.json"
 
 
 def _write_current_round_sidecars(
@@ -3258,7 +3258,7 @@ def validate_experiment_config(
     save_skills: Path | None,
     checkpoint_path: Path | None,
     strict_embeddings: bool,
-    expected_train: int | None = 50,
+    expected_train: int | None = 150,
     expected_test: int | None = 50,
     require_task_rows: bool = True,
     segment_backend: str | None = None,
@@ -4118,7 +4118,11 @@ async def _run_macro_maintenance(
     refactorer_rules: Sequence[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     token_start = maintenance_token_event_count()
+    # Eq. 16 applies to a maintenance window, independently of refactoring.
+    window_ids = {row.get("task_id") for row in train_details}
+    credit_events = [ev for ev in _current_version_events(store, credit_events or []) if ev.get("task_id") in window_ids]
     if not _refactor_enabled():
+        summary = _aggregate_skill_credit(credit_events, store=store)
         return {
             "phase": phase,
             "maintenance_targets": [],
@@ -4127,8 +4131,10 @@ async def _run_macro_maintenance(
             "overlap_refactor": {"attempts": [], "refactor_segment_coverage": []},
             "refactor_segment_coverage": [],
             "pending_skill_filter_candidates": [],
-            "skill_credit_summary": _aggregate_skill_credit(credit_events or [], store=store),
-            "skill_credit_filter_decisions": [],
+            "skill_credit_summary": summary,
+            "skill_credit_filter_decisions": _apply_skill_credit_filter(
+                store=store, credit_summary=summary, threshold=max(1, _env_int("BFCL_CREDIT_FILTER_THRESHOLD", 2))
+            ),
             "extractor_trl_update": {"enabled": bool(extractor_trl_enabled), "ran": False},
             "static_dependency_validation": validate_skill_static_dependencies(store, []),
             "run_bundle_builder": False,
@@ -4208,7 +4214,7 @@ async def _run_macro_maintenance(
         for event in (credit_events or [])
         if event.get("filter_candidate")
     ]
-    credit_summary = _aggregate_skill_credit(credit_events or [], store=store)
+    credit_summary = _aggregate_skill_credit(_current_version_events(store, credit_events or []), store=store)
     credit_filter_threshold = max(1, int(os.environ.get("BFCL_CREDIT_FILTER_THRESHOLD", "2") or "2"))
     credit_filter_decisions = _apply_skill_credit_filter(
         store=store,
@@ -4265,11 +4271,11 @@ async def _run_related_evolve_experiment(
     experiment_variant: str,
     epochs: int | None = None,
     micro_maintenance_step: int = 1,
-    macro_maintenance_step: int = 10,
+    macro_maintenance_step: int = 5,
     test_concurrency: int = 1,
     train_window_concurrency: int = 1,
-    candidate_competition_enabled: bool = False,
-    candidate_sample_count: int = 1,
+    candidate_competition_enabled: bool = True,
+    candidate_sample_count: int = 3,
     candidate_trial_retrieval: bool = True,
     heldout_allow_trial_skills: bool = False,
     heldout_allow_candidate_skills: bool = True,
@@ -4282,17 +4288,11 @@ async def _run_related_evolve_experiment(
     if rounds != effective_epochs:
         rounds = effective_epochs
     micro_maintenance_step = max(1, int(micro_maintenance_step or 1))
-    macro_maintenance_step = max(1, int(macro_maintenance_step or 10))
+    macro_maintenance_step = max(1, int(macro_maintenance_step or 5))
     test_concurrency = max(1, int(test_concurrency or 1))
     train_window_concurrency = max(1, int(train_window_concurrency or 1))
     micro_concurrency = max(1, _env_int("BFCL_MICRO_CONCURRENCY", 4))
-    candidate_competition_enabled = bool(
-        candidate_competition_enabled or _env_bool("BFCL_CANDIDATE_COMPETITION_ENABLED", False)
-    )
-    candidate_sample_count = max(
-        1,
-        int(os.environ.get("BFCL_CANDIDATE_SAMPLE_COUNT", str(candidate_sample_count)) or candidate_sample_count),
-    )
+    candidate_sample_count = max(1, int(candidate_sample_count))
     candidate_trial_retrieval = bool(candidate_trial_retrieval and _env_bool("BFCL_CANDIDATE_TRIAL_RETRIEVAL", True))
     heldout_allow_trial_skills = bool(heldout_allow_trial_skills)
     heldout_allow_candidate_skills = bool(heldout_allow_candidate_skills)
@@ -4333,8 +4333,21 @@ async def _run_related_evolve_experiment(
     start_round_index = 0
     resumed_round_state: Dict[str, Any] | None = None
     keep_events = os.getenv("SKILL_MAINTENANCE_KEEP_EVENTS", "").strip().lower() in {"1", "true", "yes"}
+    run_config = {
+        "model_name": model_name, "data_source": data_source, "execution_backend": execution_backend,
+        "prompt_style": prompt_style, "skill_injection_mode": skill_injection_mode,
+        "max_steps_per_turn": max_steps_per_turn, "temperature": temperature, "top_k_skills": top_k_skills,
+        "min_skill_score": min_skill_score, "meta_enabled": extractor_trl_enabled,
+        "macro_step": macro_maintenance_step, "micro_step": micro_maintenance_step,
+        "candidate_count": candidate_sample_count, "competition": candidate_competition_enabled,
+        "train_concurrency": train_window_concurrency, "strict_embeddings": strict_embeddings,
+        "handwritten_skills": use_handwritten_skills,
+    }
     if checkpoint and checkpoint.exists():
         payload = json.loads(checkpoint.read_text())
+        if (payload.get("run_config") != run_config
+                or any(payload.get(key) != manifest.get(key) for key in ("train_task_ids", "test_task_ids"))):
+            raise ValueError("Checkpoint split or run configuration changed. Use a new tag or checkpoint path.")
         round_reports = list(payload.get("round_reports") or [])
         completed_round_states = [
             dict(item or {})
@@ -4382,10 +4395,12 @@ async def _run_related_evolve_experiment(
                 start_round_index = int(prefix_round_state.get("round_index") or 0)
                 role_feedback = _normalize_role_feedback_memory(prefix_round_state.get("role_feedback") or role_feedback)
                 round_reports = []
+    from bfcl.skill_repository.store import HybridEmbeddingRetrievalBackend
+    store.set_retrieval_backend(HybridEmbeddingRetrievalBackend())
     debug_sink = DebugEventSink.from_env(
         base_context={
             "experiment": tag,
-            "benchmark": "bfcl_v3",
+            "benchmark": ("bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3"),
             "component": "bfcl_evolve",
         },
         collect_events=keep_events,
@@ -4621,6 +4636,8 @@ async def _run_related_evolve_experiment(
                             round_index=round_index,
                             macro_index=macro_index,
                         )
+                        if not role_rows:
+                            continue
                         role_updates[feedback_role] = await update_role_rules_from_feedback_llm(
                             role_name=feedback_role,
                             current_rules=(role_feedback.get(feedback_role) or {}).get("rules"),
@@ -4638,7 +4655,7 @@ async def _run_related_evolve_experiment(
                         )
                     macro_report["extractor_trl_update"] = {
                         "enabled": True,
-                        "ran": True,
+                        "ran": "extractor" in role_updates,
                         "summary": (role_updates.get("extractor") or {}).get("summary") or "",
                         "n_candidate_group_feedback_rows": len(feedback_rows),
                     }
@@ -4826,7 +4843,7 @@ async def _run_related_evolve_experiment(
                 candidate_names = list(prefetched_record.get("candidate_names") or []) if prefetched_record else _mentioned_skill_names(detail)
                 if prefetched_record is not None:
                     recent_credit_events = [dict(item or {}) for item in (prefetched_record.get("credit_events") or []) if isinstance(item, dict)]
-                    credit_events.extend(recent_credit_events)
+                    _record_versioned_events(store, credit_events, recent_credit_events)
                     if recent_credit_events:
                         _apply_credit_case_evidence(store=store, credit_events=credit_events)
                     credit_bundle_cases = _apply_credit_bundle_case_suggestions(
@@ -4856,7 +4873,7 @@ async def _run_related_evolve_experiment(
                             round_index=round_index,
                             task_index=task_index,
                         )
-                        credit_events.extend(recent_credit_events)
+                        _record_versioned_events(store, credit_events, recent_credit_events)
                         _apply_credit_case_evidence(store=store, credit_events=credit_events)
                         credit_bundle_cases = _apply_credit_bundle_case_suggestions(
                             store=store,
@@ -4948,7 +4965,7 @@ async def _run_related_evolve_experiment(
                     new_segments=new_segments,
                     segment_embeddings=new_segment_embeddings,
                 )
-                current_credit_context = _credit_context_by_skill(credit_events)
+                current_credit_context = _credit_context_by_skill(_current_version_events(store, credit_events))
                 micro_targets = _unique_ordered([*candidate_names, *_strong_credit_targets(recent_credit_events)])
                 micro_write_targets = _micro_write_target_names(
                     task_credit_events=recent_credit_events,
@@ -5108,6 +5125,7 @@ async def _run_related_evolve_experiment(
                 _write_json(
                     checkpoint,
                     _checkpoint_payload(
+                        run_config=run_config,
                         tag=tag,
                         rounds=rounds,
                         round_reports=round_reports,
@@ -5214,12 +5232,10 @@ async def _run_related_evolve_experiment(
                 for row in (window.get("candidate_group_decisions") or [])
             ]
             credit_summary = _aggregate_skill_credit(credit_events, store=store)
-            credit_filter_threshold = max(1, int(os.environ.get("BFCL_CREDIT_FILTER_THRESHOLD", "2") or "2"))
-            credit_filter_decisions = _apply_skill_credit_filter(
-                store=store,
-                credit_summary=credit_summary,
-                threshold=credit_filter_threshold,
-            )
+            credit_filter_decisions = [
+                decision for window in maintenance_windows
+                for decision in window.get("skill_credit_filter_decisions", [])
+            ]
             if extractor_trl_enabled:
                 existing_extractor_feedback = dict(role_feedback.get("extractor") or {})
                 role_feedback = _normalize_role_feedback_memory(
@@ -5272,7 +5288,7 @@ async def _run_related_evolve_experiment(
                 segment_ids = tuple(sorted(str(item) for item in (clique.get("segment_ids") or []) if str(item)))
                 if segment_ids:
                     seen_refactor_cliques.add(segment_ids)
-            round_train_summary = _aggregate("bfcl_v3", "related_train_round", tag, llm_config, len(train_tasks), train_details)
+            round_train_summary = _aggregate(("bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3"), "related_train_round", tag, llm_config, len(train_tasks), train_details)
             round_report = {
                 "round_index": round_index,
                 "train_summary": {k: v for k, v in round_train_summary.items() if k != "details"},
@@ -5366,6 +5382,7 @@ async def _run_related_evolve_experiment(
             _write_json(
                 checkpoint,
                 _checkpoint_payload(
+                    run_config=run_config,
                     tag=tag,
                     rounds=rounds,
                     round_reports=round_reports,
@@ -5388,7 +5405,7 @@ async def _run_related_evolve_experiment(
             1,
             llm_config,
             tools,
-            store,
+            copy.deepcopy(store),  # evaluation must not update training usage or evidence
             adapter_mode="official",
             model_name=model_name,
             execution_backend=execution_backend,
@@ -5415,12 +5432,12 @@ async def _run_related_evolve_experiment(
             os.environ.pop("BFCL_TRACE_DETAIL_LEVEL", None)
         else:
             os.environ["BFCL_TRACE_DETAIL_LEVEL"] = trace_detail_level_before
-    test_summary = _aggregate("bfcl_v3", "related_test", tag, llm_config, len(train_tasks), test_details)
+    test_summary = _aggregate(("bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3"), "related_test", tag, llm_config, len(train_tasks), test_details)
     experiment_token_breakdown = snapshot_maintenance_token_stats(start_index=0)
     if save_skills:
         store.save(save_skills)
     return {
-        "benchmark": "bfcl_v3",
+        "benchmark": ("bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3"),
         "mode": "related_task_evolve",
         "tag": tag,
         "experiment_variant": experiment_variant,
@@ -5430,7 +5447,6 @@ async def _run_related_evolve_experiment(
             "experiment_variant": experiment_variant,
             "extractor_trl_enabled": extractor_trl_enabled,
             "baseline_reused": False,
-            "manifest_path": str(PROJECT_ROOT / "data" / "manifests" / "bfcl_case_lists" / "curated_related_manifest_50_50.json"),
             "rounds": rounds,
             "epochs": effective_epochs,
             "micro_maintenance_step": micro_maintenance_step,
@@ -5605,9 +5621,9 @@ async def _run_related_baseline(
         phase="related_baseline_test",
         concurrency=test_concurrency,
     )
-    summary = _aggregate("bfcl_v3", "related_task_baseline", tag, llm_config, len(manifest.get("train_task_ids") or []), details)
+    summary = _aggregate(("bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3"), "related_task_baseline", tag, llm_config, len(manifest.get("train_task_ids") or []), details)
     return {
-        "benchmark": "bfcl_v3",
+        "benchmark": ("bfcl_v4" if data_source == "bfcl_eval_bundle" else "bfcl_v3"),
         "mode": "related_task_baseline",
         "tag": tag,
         "experiment_variant": "baseline",
@@ -5617,7 +5633,6 @@ async def _run_related_baseline(
             "experiment_variant": "baseline",
             "extractor_trl_enabled": False,
             "baseline_reused": True,
-            "manifest_path": str(PROJECT_ROOT / "data" / "manifests" / "bfcl_case_lists" / "curated_related_manifest_50_50.json"),
             "rounds": 0,
             "top_k_skills": 0,
             "skill_injection_mode": "none",
@@ -5637,24 +5652,24 @@ async def _run_related_baseline(
 async def main_async() -> None:
     parser = argparse.ArgumentParser(description="Run the BFCL overlap-refactor experiment")
     parser.add_argument("--mode", choices=["build-manifest", "validate-manifest", "validate-config", "baseline", "evolve", "analyze"], required=True)
-    parser.add_argument("--manifest", type=Path, default=PROJECT_ROOT / "data" / "manifests" / "bfcl_case_lists" / "curated_related_manifest_50_50.json")
-    parser.add_argument("--expected-train-size", type=int, default=50)
+    parser.add_argument("--manifest", type=Path, help="Path to a custom BFCL split.")
+    parser.add_argument("--expected-train-size", type=int, default=150)
     parser.add_argument("--expected-test-size", type=int, default=50)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--baseline-result", type=Path, default=None)
     parser.add_argument("--evolve-result", type=Path, default=None)
-    parser.add_argument("--cache-dir", type=Path, default=PROJECT_ROOT / "data" / "benchmarks" / "bfcl_v3")
-    parser.add_argument("--llm-config", default="local_claude_proxy")
-    parser.add_argument("--model-name", default="claude-sonnet-4-6")
+    parser.add_argument("--cache-dir", type=Path, default=PROJECT_ROOT / "data" / "benchmarks" / "bfcl")
+    parser.add_argument("--llm-config", default="default")
+    parser.add_argument("--model-name", default=os.getenv("OPENAI_MODEL") or os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6")
     parser.add_argument("--data-source", choices=["bfcl_eval_bundle", "hf_v3"], default="bfcl_eval_bundle")
     parser.add_argument("--rounds", type=int, default=1, help="Legacy alias for epochs; mainline defaults to one epoch.")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--micro-maintenance-step", type=int, default=1)
-    parser.add_argument("--macro-maintenance-step", type=int, default=10)
+    parser.add_argument("--macro-maintenance-step", type=int, default=5)
     parser.add_argument("--test-concurrency", type=int, default=int(os.environ.get("BFCL_RELATED_TEST_CONCURRENCY", "1") or "1"))
     parser.add_argument("--train-window-concurrency", type=int, default=int(os.environ.get("BFCL_RELATED_TRAIN_WINDOW_CONCURRENCY", "1") or "1"))
-    parser.add_argument("--enable-candidate-competition", action="store_true", default=_env_bool("BFCL_CANDIDATE_COMPETITION_ENABLED", False))
-    parser.add_argument("--candidate-sample-count", type=int, default=int(os.environ.get("BFCL_CANDIDATE_SAMPLE_COUNT", "1") or "1"))
+    parser.add_argument("--enable-candidate-competition", action=argparse.BooleanOptionalAction, default=_env_bool("BFCL_CANDIDATE_COMPETITION_ENABLED", True))
+    parser.add_argument("--candidate-sample-count", type=int, default=int(os.environ.get("BFCL_CANDIDATE_SAMPLE_COUNT", "3") or "3"))
     parser.add_argument("--candidate-group-min-usage", type=int, default=int(os.environ.get("BFCL_CANDIDATE_GROUP_MIN_USAGE", "1") or "1"))
     parser.add_argument(
         "--candidate-group-low-usage-macros",
@@ -5703,21 +5718,31 @@ async def main_async() -> None:
     parser.add_argument("--skill-injection-mode", choices=["none", "prompt_only", "tool_only", "hybrid"], default="prompt_only")
     parser.add_argument("--max-steps-per-turn", type=int, default=20)
     parser.add_argument("--max-task-seconds", type=float, default=180.0)
-    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--synthetic-continue", action="store_true")
     parser.add_argument("--explicit-skill-tool", action="store_true")
-    parser.add_argument("--tag", default="claude46_official_related50_50")
+    parser.add_argument("--tag", default="related")
     parser.add_argument("--use-handwritten-skills", action="store_true")
     parser.add_argument("--save-skills", type=Path, default=None)
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--macro-snapshot-dir", type=Path, default=None)
     parser.add_argument("--output-detail-level", choices=["compact", "full"], default="compact")
-    parser.add_argument("--disable-extractor-trl", action="store_true")
+    parser.add_argument("--disable-extractor-trl", "--static", action="store_true", help="Disable online role-rule updates")
     parser.add_argument("--experiment-variant", default="w_extractor_reusage_trl")
     args = parser.parse_args()
     os.environ["BFCL_CANDIDATE_GROUP_MIN_USAGE"] = str(max(1, int(args.candidate_group_min_usage or 1)))
     low_usage_macros = args.candidate_group_no_usage_macros if args.candidate_group_no_usage_macros is not None else args.candidate_group_low_usage_macros
     os.environ["BFCL_CANDIDATE_GROUP_LOW_USAGE_MACROS"] = str(max(1, int(low_usage_macros or 1)))
+    if args.manifest is None:
+        if (args.mode != "build-manifest" and args.data_source == "bfcl_eval_bundle"
+                and (args.expected_train_size, args.expected_test_size) == (150, 50)):
+            args.manifest = Path(__file__).parent / "splits" / "related_150_50.json"
+        else:
+            args.manifest = PROJECT_ROOT / "data" / "manifests" / (
+                f"{args.data_source}_{args.expected_train_size}_{args.expected_test_size}.json"
+            )
+    if args.disable_extractor_trl and args.experiment_variant == "w_extractor_reusage_trl":
+        args.experiment_variant = "static"
     resolved_output = args.output or _default_output_path(args.mode, args.tag)
     resolved_checkpoint = args.checkpoint or _phase_partial_path(resolved_output, "checkpoint")
 
@@ -5731,7 +5756,7 @@ async def main_async() -> None:
         )
         args.manifest.parent.mkdir(parents=True, exist_ok=True)
         args.manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
-        print(json.dumps({"manifest": str(args.manifest), "validation": validate_curated_manifest(manifest)}, ensure_ascii=False, indent=2))
+        print(json.dumps({"manifest": str(args.manifest), "validation": validate_curated_manifest(manifest, expected_train=args.expected_train_size, expected_test=args.expected_test_size)}, ensure_ascii=False, indent=2))
         return
 
     manifest = load_or_build_curated_manifest(
@@ -5774,6 +5799,8 @@ async def main_async() -> None:
             require_task_rows=args.mode != "analyze",
         )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not payload["ok"]:
+            raise SystemExit(1)
         return
 
     if args.mode == "analyze":
@@ -5788,6 +5815,10 @@ async def main_async() -> None:
         print(json.dumps({"output": str(out)}, ensure_ascii=False, indent=2))
         return
 
+    from common.runtime import config as runtime_config
+    settings = runtime_config.llm.get(args.llm_config, runtime_config.llm["default"])
+    if not settings.api_key and not settings.base_url:
+        raise ValueError("Set ANTHROPIC_API_KEY or OPENAI_API_KEY before running a model")
     tools = load_bfcl_tools(args.cache_dir, data_source=args.data_source)
     if args.mode == "baseline":
         payload = await _run_related_baseline(

@@ -1,20 +1,30 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hisme"
 version = "0.1.0"
-description = "HiSME benchmark artifact for skill extraction, retrieval, maintenance, and evaluation."
+description = "Hierarchical skill meta-evolving for BFCL and MineDojo agents"
+readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "runtime/LICENSE-MineDojo"]
 dependencies = [
   "anthropic>=0.34.0",
   "datasets>=2.19.0",
+  "httpx>=0.27.0",
+  "mpmath==1.3.0",
   "numpy>=1.24.0",
   "openai>=1.30.0",
 ]
 
+[project.urls]
+Paper = "https://arxiv.org/abs/2605.28390"
+Repository = "https://github.com/kehan0123/HiSME"
+
 [project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.9"]
 pgvector = [
   "pgvector>=0.2.5",
   "sqlalchemy>=2.0.0",
@@ -23,3 +33,11 @@ pgvector = [
 
 [tool.setuptools.packages.find]
 include = ["bfcl*", "common*", "minedojo_code*"]
+
+[tool.setuptools.package-data]
+bfcl = ["splits/*.json"]
+"minedojo_code.client" = ["prompts/*.txt"]
+"minedojo_code.server" = ["serve_env.sh"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

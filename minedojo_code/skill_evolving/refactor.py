@@ -1,15 +1,8 @@
-"""refactor.py — paper §3.1.5 clique refactoring.
+"""Refactor related skills using overlap evidence and regression tests.
 
-The macro maintenance pass already accepts a ``refactor_hook`` parameter
-(see ``macro_maintenance.run_macro_maintenance`` line 88). This module
-provides a concrete hook implementation: embedding-based clustering of
-similar active skills + LLM-driven merger + bundle-test gate.
-
-Status semantics mirror ``skill_evolving/reference/skill_store.py:81-95``:
-when we commit a merge we call ``store.add(merged_skill)`` with the
-cluster leader's name, which automatically bumps version + pushes the
-old version to ``history``. Other cluster members get
-``store.disable(name, reason="merged into <leader>")``.
+The training loop supplies an overlap graph. Without a graph the standalone
+hook can cluster skills by embedding similarity. An accepted merge commits
+one new leader revision and disables the remaining source skills.
 
 Public surface:
 
@@ -35,6 +28,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from .embedding_config import embedding_credentials
 import re
 import threading
 import time
@@ -103,11 +97,9 @@ def _embed_skills(skills: Sequence[Skill]) -> Optional[Any]:
         # Same env-var split as skill_retriever: SKILL_EMBEDDING_* override
         # OPENAI_* so the LLM gateway and the embedding endpoint can differ
         # (e.g. Anthropic for LLM + Zhipu embedding-3 for retrieval).
-        emb_key = (os.environ.get("SKILL_EMBEDDING_API_KEY")
-                   or os.environ.get("OPENAI_API_KEY", ""))
-        emb_base = (os.environ.get("SKILL_EMBEDDING_BASE_URL")
-                    or os.environ.get("OPENAI_API_BASE")
-                    or os.environ.get("OPENAI_BASE_URL", ""))
+        emb_key, emb_base = embedding_credentials()
+        if not emb_key or emb_key.startswith("sk-ant-"):
+            return None
         emb_dim_env = os.environ.get("SKILL_EMBEDDING_DIMENSIONS")
         emb_kwargs: Dict[str, Any] = {"model": emb_model, "input": texts}
         if emb_dim_env:
@@ -294,6 +286,8 @@ def _llm_merge(
     cluster: Sequence[Skill],
     *,
     llm_client: LLMClient,
+    evidence: str = "",
+    role_rules: str = "",
 ) -> Tuple[Optional[Skill], str]:
     """Call LLM to synthesize a merged skill.
 
@@ -301,10 +295,10 @@ def _llm_merge(
     chooses to skip or returns malformed output; ``reason`` always
     explains why (suitable for the attempt log).
     """
-    user_msg = _build_merger_user_msg(cluster)
+    user_msg = _build_merger_user_msg(cluster) + "\nTrace evidence:\n" + evidence
     try:
         response = llm_client.generate(
-            system=MERGER_SYSTEM, user=user_msg, tag="refactor")
+            system=MERGER_SYSTEM + "\n" + role_rules, user=user_msg, tag="refactor")
     except Exception as exc:
         return None, f"LLM call failed: {type(exc).__name__}: {exc}"
 
@@ -342,6 +336,19 @@ def _llm_merge(
     merged.lang = "py"
     merged.stale = False
 
+    # The proposal must preserve calls from every source skill. Keep the
+    # original trace intact and record the old function name for future tests.
+    for source in cluster:
+        if source.name == name:
+            continue
+        for bucket in ("positive_cases", "negative_cases", "integration_cases"):
+            for original in getattr(source.bundle, bucket):
+                case = copy.deepcopy(original)
+                case.fragment.setdefault("source_callable", source.name)
+                getattr(merged.bundle, bucket).append(case)
+        if source.test_code:
+            merged.test_code += f"\n{source.name} = {name}\n{source.test_code}\n"
+
     # Union of source_problems / source_segments across the cluster.
     seen_sp: List[str] = list(merged.source_problems)
     for sk in cluster:
@@ -361,7 +368,6 @@ def _llm_merge(
                 seen_seg.append(seg)
     merged.source_segments = seen_seg
 
-    # Record refactor in refinement_history (paper §3.1.6 hooks).
     merged.refinement_history = list(merged.refinement_history or []) + [{
         "kind": "refactor_merge",
         "merged_from": [sk.name for sk in cluster if sk.name != name],
@@ -372,37 +378,20 @@ def _llm_merge(
     return merged, "merger ok"
 
 
-# ── Bundle-test gate (lenient: accept layer 1+2 pass) ───────────────────────
-
-
 def _gate_bundle_test(merged: Skill, store: SkillStore) -> Tuple[bool, str]:
-    """Run bundle test on the merged skill. Lenient: accept if syntax +
-    load both pass, even if layer 3 case execution fails (because case
-    execution requires controller mocking which is fragile for minedojo
-    skills). Strict pass also accepted obviously."""
+    """Require the full maintained bundle to pass before a merge."""
+    retired = set(merged.refinement_history[-1].get("merged_from", [])) if merged.refinement_history else set()
+    for skill in [merged, *store.active_and_pending()]:
+        if skill is not merged and skill.name in retired | {merged.name}:
+            continue
+        missing = retired.intersection(store._detect_dependencies(skill))
+        if missing:
+            return False, f"{skill.name} still depends on {sorted(missing)}"
     try:
         result = bundle_test_minedojo(merged, store, case_timeout_s=2.0)
     except Exception as exc:
         return False, f"bundle test crashed: {type(exc).__name__}: {exc}"
-
-    if result.passed:
-        return True, "bundle test passed (all layers)"
-
-    # Lenient mode: syntax + load are the meaningful gates for refactor;
-    # layer-3 case checks often fail because BundleCases were authored
-    # against a specific skill implementation and may not match the
-    # merged signature. We accept syntax+load and rely on the LLM to
-    # have preserved the signature shape.
-    if result.syntax_ok and result.load_ok:
-        return True, (
-            "bundle test partial pass (syntax+load ok, layer3 fail "
-            f"tolerated): {(result.error or '')[:200]}"
-        )
-
-    return False, f"bundle test failed: {(result.error or '')[:300]}"
-
-
-# ── Leader selection ────────────────────────────────────────────────────────
+    return result.passed, ("passed" if result.passed else result.error or str(result.failure_reasons))
 
 
 def _pick_leader(cluster: Sequence[Skill]) -> Skill:
@@ -436,6 +425,7 @@ def build_clique_refactor_hook(
     min_cluster_size: int = 2,
     code_only: bool = True,
     active_only: bool = True,
+    role_feedback: Any = None,
 ) -> Callable[[SkillStore, Any], Dict[str, Any]]:
     """Return a refactor_hook closure suitable for
     ``macro_maintenance.run_macro_maintenance``.
@@ -444,8 +434,7 @@ def build_clique_refactor_hook(
       * Considers only ``kind=code`` and ``status=active`` skills.
       * Clusters via cosine sim > ``threshold`` on OpenAI text embeddings.
       * Drops clusters of size <2 or >``max_cluster_size``.
-      * For each cluster: LLM merges → bundle-test gate (lenient: layer
-        1+2 must pass; layer 3 tolerated) → if pass: ``store.add()`` (which
+      * For each cluster: LLM merges → strict bundle gate → if pass: ``store.commit_revision()`` (which
         version-bumps the leader and pushes old version to history) +
         ``store.disable()`` for the rest with reason="merged into <leader>".
       * Returns ``{"attempts": [...], "summary": "..."}`` per the
@@ -462,12 +451,12 @@ def build_clique_refactor_hook(
         promoted_pending: List[str] = []
         relations_added: List[Dict[str, Any]] = []
 
-        # ── Path A: clique-driven (paper §3.1.8) ──────────────────────
         # When the macro loop hands us an OverlapGraph, drive refactor
         # off filtered cliques (require segment + multi-task coverage).
         # Falls through to the legacy embedding-cluster path when G is
         # not supplied.
         clique_clusters: List[Sequence[Skill]] = []
+        evidence = {}
         if overlap_graph is not None:
             try:
                 cliques = overlap_graph.find_candidate_cliques()
@@ -493,16 +482,19 @@ def build_clique_refactor_hook(
                         if sk.status not in ("active", "pending"):
                             continue
                         cluster.append(sk)
-                    if len(cluster) >= min_cluster_size:
+                    ids = tuple(sk.name for sk in cluster)
+                    segments = [overlap_graph.nodes[i] for i in c.segment_node_ids()]
+                    if not any(n.source_task_id in window.task_ids for n in segments):
+                        continue
+                    if (min_cluster_size <= len(cluster) <= max_cluster_size and ids not in evidence
+                            and c.edge_types_present.intersection({"tool", "embedding", "error"})):
+                        evidence[ids] = "\n".join(f"{n.source_task_id}: {n.text[:900]}" for n in segments[:4])
                         clique_clusters.append(cluster)
             except Exception as exc:
-                print(
-                    f"[refactor] clique extraction failed "
-                    f"({type(exc).__name__}: {exc}); falling back to embedding cluster",
-                    flush=True,
-                )
+                raise RuntimeError("Clique selection failed") from exc
+            if not clique_clusters:
+                return {"attempts": [], "summary": "No qualifying cross-task clique"}
 
-        # ── Step 1: candidates ─────────────────────────────────────────
         candidates: List[Skill] = []
         for sk in store.skills:
             if code_only and sk.kind != "code":
@@ -521,7 +513,7 @@ def build_clique_refactor_hook(
             clusters = clique_clusters
             print(
                 f"[refactor] using {len(clusters)} clique-driven cluster(s) "
-                f"from OverlapGraph (paper §3.1.8 path A)",
+                f"from OverlapGraph",
                 flush=True,
             )
         else:
@@ -549,6 +541,8 @@ def build_clique_refactor_hook(
 
         # ── Step 4 + 5: per-cluster merge + commit ─────────────────────
         for cluster in clusters:
+            if any(store.get(sk.name) is not sk or sk.status not in ("active", "pending") for sk in cluster):
+                continue
             cluster_names = [sk.name for sk in cluster]
             attempt: Dict[str, Any] = {
                 "cluster": cluster_names,
@@ -559,7 +553,11 @@ def build_clique_refactor_hook(
             }
 
             try:
-                merged, merge_reason = _llm_merge(cluster, llm_client=llm_client)
+                merged, merge_reason = _llm_merge(
+                    cluster, llm_client=llm_client,
+                    evidence=evidence.get(tuple(cluster_names), ""),
+                    role_rules=role_feedback.render_for_extractor_prompt() if role_feedback else "",
+                )
             except Exception as exc:
                 attempt["reason"] = (
                     f"LLM merge crashed: {type(exc).__name__}: {exc}")
@@ -582,14 +580,11 @@ def build_clique_refactor_hook(
 
             # ── Commit ────────────────────────────────────────────────
             try:
-                store.add(merged)  # same name → version bump + history push
+                store.commit_revision(merged, role="refactorer")
                 demoted: List[str] = []
                 cluster_promoted: List[str] = []
                 for sk in cluster:
                     if sk.name == merged.name:
-                        # paper §3.1.7 PromotePendingEvidence — if the leader
-                        # was pending, the accepted refactor proves it
-                        # earns active status.
                         if sk.status == "pending":
                             store.promote(sk.name,
                                           reason=f"macro evidence: clique merge",
@@ -597,9 +592,6 @@ def build_clique_refactor_hook(
                             cluster_promoted.append(sk.name)
                         continue
                     try:
-                        # paper §3.1.7 PromotePendingEvidence ALSO covers the
-                        # losers: their semantic content is now active in the
-                        # leader, so we want lineage rather than disappearance.
                         if sk.status == "pending":
                             # promote then immediately disable so the lineage
                             # shows pending→active→disabled with reason
@@ -612,7 +604,6 @@ def build_clique_refactor_hook(
                             reason=f"merged into {merged.name}",
                         )
                         demoted.append(sk.name)
-                        # paper §3.1.8 UpdateSkillRelations
                         store.add_relation(
                             sk.name, target=merged.name, kind="merged_into",
                             reason="macro refactor merge",

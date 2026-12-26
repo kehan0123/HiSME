@@ -1,28 +1,4 @@
-"""credit_assigner.py — paper §3.1.5 Credit Assignment (Algo 3 upper half).
-
-Per-task LLM call that attributes the final outcome to each retrieved /
-injected / used skill, producing a CreditReport with per-skill judgments and
-bundle-case suggestions. The downstream :mod:`bundle_cases` module turns the
-suggestions into actual :class:`SkillBundleCase` objects with polarity gating.
-
-If the LLM call fails (gateway down, timeout, malformed JSON, etc.), we fall
-back to a 0/1 ground-truth signal derived from ``verify_success``: every
-retrieved skill is marked ``helpful`` (success) or ``harmful`` (failure)
-with confidence 0.5. This guarantees the evolve loop never stalls just
-because the credit assigner had a bad day.
-
-Usage (called from train.py main loop, paper Algo 1 step 2):
-
-    credit = assign_credit(
-        task=task_dict,
-        learn_trace=trace_dict,             # parsed trace JSON
-        verify_trace=verify_trace_dict,     # parsed verify trace JSON (or None)
-        verify_success=bool,
-        relevant_skills=retrieved_or_used_names,
-        store=store,
-    )
-    # credit.skill_events: List[CreditEvent]
-"""
+"""Assign credit to skills exposed during a task."""
 from __future__ import annotations
 
 import json
@@ -41,11 +17,7 @@ from minedojo_code.skill_evolving.skill_manager.skill_store import Skill, SkillS
 
 @dataclass
 class BundleCaseSuggestion:
-    """A suggestion for the BundleCases module to materialize.
-
-    Mirrors paper §3.1.5: ``polarity / focus_turn_indices / expected_contract /
-    task_fragment_policy / reason``.
-    """
+    """A trace fragment proposed for regression testing."""
     polarity: str = "neutral"           # positive | negative | integration | neutral
     focus_turn_indices: List[int] = field(default_factory=list)
     expected_contract: str = ""
@@ -55,10 +27,7 @@ class BundleCaseSuggestion:
 
 @dataclass
 class CreditEvent:
-    """Per-skill credit verdict (paper §3.1.5).
-
-    ``judgment`` ∈ {helpful, harmful, neutral, uncertain}.
-    """
+    """Credit assigned to one skill on one task."""
     skill_name: str
     judgment: str = "uncertain"
     confidence: float = 0.0
@@ -72,6 +41,7 @@ class CreditEvent:
     filter_candidate: bool = False
     bundle_case_suggestions: List[BundleCaseSuggestion] = field(default_factory=list)
     task_id: str = ""
+    skill_version: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -98,8 +68,7 @@ class CreditReport:
         return {ev.skill_name: ev for ev in self.skill_events}
 
     def strong_targets(self) -> List[str]:
-        """Skills with strong helpful/harmful credit. Used by Algo 4 to pick
-        targets for micro maintenance."""
+        """Return skills with strong positive or negative evidence."""
         names: List[str] = []
         for ev in self.skill_events:
             if ev.judgment not in {"helpful", "harmful"}:
@@ -125,18 +94,15 @@ class CreditReport:
 
 
 def retrieved_or_used_skills(trace: Dict[str, Any]) -> List[str]:
-    """Union of every ``retrieved_skills`` entry across all steps.
-
-    Used as the candidate set for credit assignment (paper §3.1.5
-    "retrieved/injected/used"). De-duplicated, preserves first-seen order.
-    """
+    """Return distinct skill names in order of first exposure."""
     seen: List[str] = []
     seen_set: set = set()
     for step in trace.get("steps", []) or []:
-        for name in step.get("retrieved_skills", []) or []:
-            if name and name not in seen_set:
-                seen.append(name)
-                seen_set.add(name)
+        for field_name in ("retrieved_skills", "step_retrieved_skills", "step_injected_skills", "used_skills"):
+            for name in step.get(field_name) or []:
+                if name and name not in seen_set:
+                    seen.append(name)
+                    seen_set.add(name)
     return seen
 
 
@@ -152,12 +118,7 @@ def assign_credit(
     timeout: int = 120,
     enable_llm: Optional[bool] = None,
 ) -> CreditReport:
-    """paper §3.1.5 Algo 3 upper half. Returns a :class:`CreditReport`.
-
-    If the LLM is disabled (env ``CREDIT_ASSIGNER_ENABLE_LLM=0``) or the call
-    fails for any reason, we synthesize a fallback report from
-    ``verify_success`` so the evolve loop has *something* to act on.
-    """
+    """Assign per-skill credit and mark missing judgments as uncertain."""
     task_id = str(task.get("task_id") or "")
     skill_list = list(dict.fromkeys(name for name in relevant_skills if name))
 
@@ -211,10 +172,8 @@ def _verify_success_fallback(
     reason: str,
     learn_trace: Optional[Dict[str, Any]] = None,
 ) -> CreditReport:
-    """Coarse 0/1 verdict: every retrieved skill is helpful (if verify ok)
-    or harmful (if verify failed). Confidence is 0.5 — we have a real signal
-    but no per-skill resolution."""
-    judgment = "helpful" if verify_success else "harmful"
+    """Record exposure without fabricating per-skill evidence."""
+    judgment = "uncertain"
     used_set = _used_skill_names_from_trace(learn_trace)
     events: List[CreditEvent] = []
     for name in skill_names:
@@ -222,10 +181,10 @@ def _verify_success_fallback(
             skill_name=name,
             task_id=task_id,
             judgment=judgment,
-            confidence=0.5,
+            confidence=0.0,
             evidence_strength="weak",
             attribution_scope="task",
-            effect_type="correctness_gain" if verify_success else "correctness_harm",
+            effect_type="",
             reason=f"fallback (no LLM): verify_success={verify_success}",
             used=name in used_set,
             refinement_required=False,
@@ -258,12 +217,10 @@ def _used_skill_names_from_trace(trace: Optional[Dict[str, Any]]) -> set:
             code = str(exec_block.get("code") or "")
         if not code:
             continue
-        for name in step.get("retrieved_skills", []) or []:
-            if not name:
-                continue
-            # Cheap call check
-            if re.search(rf"\b{re.escape(name)}\s*\(", code):
-                used.add(name)
+        for field_name in ("retrieved_skills", "step_retrieved_skills", "step_injected_skills", "used_skills"):
+            for name in step.get(field_name) or []:
+                if name and re.search(rf"\b{re.escape(name)}\s*\(", code):
+                    used.add(name)
     return used
 
 
@@ -357,7 +314,9 @@ def _llm_assign_credit(
     for raw in payload.get("skill_events", []) or []:
         if not isinstance(raw, dict):
             continue
-        events.append(_event_from_dict(raw, task_id=task_id))
+        event = _event_from_dict(raw, task_id=task_id)
+        if event.skill_name in skill_list and not any(e.skill_name == event.skill_name for e in events):
+            events.append(event)
 
     # Make sure every skill in skill_list has an event (LLM might miss some).
     seen = {ev.skill_name for ev in events}

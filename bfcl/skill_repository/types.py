@@ -219,7 +219,7 @@ class SkillArtifact:
         # Pending skills are repository candidates, not execution-time aids.
         # They can participate in maintenance/refactor, but must not pollute
         # executor retrieval before posterior evidence promotes them.
-        return not self.is_disabled() and self.status not in {"pending", "rejected", "archived"}
+        return not self.is_disabled() and not self.stale and self.status in {"active", "trial"}
 
     def version_kind(self) -> str:
         explicit = str(self.metadata.get("version_kind", "")).strip().lower()

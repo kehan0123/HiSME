@@ -1,198 +1,56 @@
 # HiSME
 
-This repository contains the HiSME experiment code for BFCL and MineDojo.
+[You Live More Than Once: Towards Hierarchical Skill Meta-Evolving](https://arxiv.org/abs/2605.28390)
 
-## Layout
+## Install
 
-```text
-common/   # shared config and runtime helpers
-bfcl/     # BFCL experiment
-```
-
-The primary command is:
-
-```bash
-python -m bfcl --help
-```
-
-`python -m bfcl.experiment ...` is equivalent.
-
-## Setup
-
-Use Python 3.10 or newer.
+Run from the repository root with Python 3.10+.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e .
+python -m pip install -e .
 ```
 
-Optional pgvector-backed retrieval dependencies:
+## Configure the model
+
+Anthropic
 
 ```bash
-pip install -e '.[pgvector]'
-```
-
-## LLM Configuration
-
-The experiment supports OpenAI-compatible and Anthropic tool-call endpoints.
-
-```bash
-export OPENAI_API_KEY=...
-export OPENAI_MODEL=gpt-4o-mini
-```
-
-For Anthropic, use the same variables with a Claude model:
-
-```bash
-export ANTHROPIC_API_KEY=...
+export ANTHROPIC_API_KEY="<api-key>"
 export ANTHROPIC_MODEL=claude-sonnet-4-6
 ```
 
-Optional runtime overrides:
+Or use an OpenAI-compatible endpoint.
 
 ```bash
-export OPENAI_BASE_URL=http://127.0.0.1:4000/v1
-export OPENAI_MAX_TOKENS=4096
-export TE_RESULTS_DIR=/path/to/results
-export TE_PROJECT_ROOT=/path/to/this/repo
+export OPENAI_API_TYPE=openai
+export OPENAI_API_BASE="<base-url>"
+export OPENAI_API_KEY="<api-key>"
+export OPENAI_MODEL="<model>"
 ```
 
-If `TE_RESULTS_DIR` is not set, runs write to `results/`. Downloaded BFCL data
-and generated manifests are written under `data/`.
+## BFCL-v4
 
-## Sanity Checks
+[Prepare the BFCL data and evaluator](bfcl/README.md), then run training and evaluation.
 
 ```bash
-python -m bfcl --help
-python -m minedojo_code.run.train --help
-python -c "import bfcl.experiment; import bfcl.manifest; import bfcl.segment_index"
+python -m bfcl --mode baseline --tag run1
+python -m bfcl --mode evolve --tag run1 --save-skills results/run1-skills.json
+python -m bfcl --mode analyze --tag run1 \
+  --baseline-result results/bfcl_run1_baseline.json \
+  --evolve-result results/bfcl_run1_evolve.json
 ```
 
-## Official BFCL Bundle
+## MineDojo
 
-For the official BFCL bundle path, unpack `bfcl-eval` and point the code at it:
+[Start the simulator in a separate terminal](runtime/README.md), then run the client.
 
 ```bash
-export BFCL_OFFICIAL_UNPACK=/tmp/bfcl_pkg/unpack
-python -m bfcl --mode validate-config
-```
-
-By default the experiment uses:
-
-```text
-data/manifests/bfcl_case_lists/curated_related_manifest_50_50.json
-```
-
-If the manifest does not exist, `build-manifest` creates it from BFCL tasks:
-
-```bash
-python -m bfcl \
-  --mode build-manifest \
-  --expected-train-size 50 \
-  --expected-test-size 50
-```
-
-## Run Baseline
-
-```bash
-python -m bfcl \
-  --mode baseline \
-  --data-source bfcl_eval_bundle \
-  --execution-backend official \
-  --tag baseline_related50_50
-```
-
-For a HuggingFace-data smoke run without the official execution backend:
-
-```bash
-python -m bfcl \
-  --mode baseline \
-  --data-source hf_v3 \
-  --execution-backend local_mock \
-  --expected-train-size 5 \
-  --expected-test-size 5 \
-  --manifest data/manifests/bfcl_related_5_5.json \
-  --tag smoke_baseline
-```
-
-## Run HiSME
-
-```bash
-python -m bfcl \
-  --mode evolve \
-  --data-source bfcl_eval_bundle \
-  --execution-backend official \
-  --epochs 1 \
-  --micro-maintenance-step 1 \
-  --macro-maintenance-step 10 \
-  --skill-injection-mode prompt_only \
-  --top-k-skills 2 \
-  --tag hisme_related50_50
-```
-
-The evolve run performs online skill extraction and maintenance on the train
-split, then evaluates the maintained skill store on the held-out test split.
-
-## Run MineDojo
-
-MineDojo requires an external MineDojo/Minecraft runtime in addition to this
-package. The experiments use a modified MineDojo package; it is not bundled in
-this repository and will be provided separately.
-
-Start one environment server:
-
-```bash
-cd minedojo_code/server
-./serve_env.sh
-```
-
-Run one client rollout:
-
-```bash
-export OPENAI_API_KEY=...
-export OPENAI_MODEL=claude-sonnet-4-6
-python minedojo_code/client/dynamic_client.py \
-  --task-id harvest_1_planks_plains \
-  --max-rounds 25 \
-  --api-url http://127.0.0.1:10000
-```
-
-Run the HiSME MineDojo training loop:
-
-```bash
-python -m minedojo_code.run.train \
-  --category all \
-  --epochs 1 \
-  --rounds 100 \
-  --wall-time 60 \
-  --api-url http://127.0.0.1:10000 \
-  --experiment hisme_minedojo_train \
-  --store-path minedojo_code/run/skills_store.json \
-  --fresh
-```
-
-Evaluate with a frozen skill store:
-
-```bash
-python -m minedojo_code.run.test \
-  --mode evolve \
-  --category all \
-  --rounds 50 \
-  --wall-time 45 \
-  --workers 1 \
-  --keys "$OPENAI_API_KEY" \
-  --api-url http://127.0.0.1:10000 \
-  --store-path minedojo_code/run/skills_store.json \
-  --experiment hisme_minedojo_eval
-```
-
-## Analyze Results
-
-```bash
-python -m bfcl \
-  --mode analyze \
-  --baseline-result results/bfcl_related_baseline_<tag>.json \
-  --evolve-result results/bfcl_related_evolve_<tag>.json \
-  --output results/bfcl_related_analysis.json
+export MINEDOJO_API_URL=http://127.0.0.1:10000
+python -m minedojo_code.run.train --category all --experiment train-1 \
+  --store-path results/minedojo/train-1/skills_store.json
+python -m minedojo_code.run.test --mode noskill --category all --experiment baseline-1
+python -m minedojo_code.run.test --mode evolve --category all --experiment eval-1 \
+  --store-path results/minedojo/train-1/skills_store.json
 ```

@@ -1147,7 +1147,7 @@ def _parse_role_rule_update_text(text: str, *, max_rules: int, prefix: str) -> D
             rules.append({"focus": focus, "text": text_value})
     return {
         "analysis": analysis,
-        "summary": summary or (analysis[:180] if analysis else ""),
+        "summary": summary,
         "rules": _normalize_feedback_rules(rules, max_rules=max_rules, prefix=prefix),
         "raw_response": raw,
         **({"parse_warning": json_parse_error} if json_parse_error else {}),
@@ -1320,7 +1320,7 @@ def _json_role_client(*, llm_config: str, model_name: str | None) -> JsonRoleCli
 
     cfg = config.llm.get(llm_config, config.llm["default"])
     model = model_name or cfg.model
-    if str(model or "").startswith("claude-") or "anthropic" in str(cfg.base_url or "") or "127.0.0.1:4000" in str(cfg.base_url or ""):
+    if cfg.api_type == "anthropic" or (str(model or "").startswith("claude-") and not os.getenv("OPENAI_API_TYPE")):
         return AnthropicJsonRoleClient()
     return GenericJsonRoleClient()
 
@@ -2706,6 +2706,7 @@ async def update_role_rules_from_feedback_llm(
     normalized_role = str(role_name or "extractor").strip().lower() or "extractor"
     if normalized_role not in ROLE_RULE_UPDATE_SYSTEMS:
         normalized_role = "extractor"
+    max_rules = max(1, min(5, max_rules))
     prefix = f"{normalized_role}_rule"
     normalized_current = _normalize_feedback_rules(current_rules, max_rules=max_rules, prefix=prefix)
     if not feedback_rows:
@@ -2747,7 +2748,8 @@ async def update_role_rules_from_feedback_llm(
             metadata=metadata,
         )
         data = _parse_role_rule_update_text(response_text, max_rules=max_rules, prefix=prefix)
-    updated_rules = _normalize_feedback_rules(data.get("rules"), max_rules=max_rules, prefix=prefix)
+    complete = all(isinstance(data.get(k), str) and data[k].strip() for k in ("analysis", "summary"))
+    updated_rules = _normalize_feedback_rules(data.get("rules"), max_rules=max_rules, prefix=prefix) if complete else []
     new_rule_count = len(updated_rules)
     empty_update_reason = ""
     if not updated_rules:

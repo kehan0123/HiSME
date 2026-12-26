@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""extract_skills.py — v2 — 从 codeact_v3 trace 提取 code + note skill。
-
-Compared with v1 the extractor now:
-  - Filters down to *productive* rounds first (status=success or
-    inventory-changing log lines, plus rounds explicitly flagged by the
-    rule_critic / visual_critic if present).
-  - Splits long traces into ≤3 round segments and asks the LLM per-segment
-    so we don't blow past context on 200-round runs.
-  - Exposes `extract_skills_into_store(trace, store, ...)` for in-process
-    use by train.py — no subprocess re-load needed.
-  - Builds a workflow record per trace and stores it on the SkillStore.
-  - CLI is unchanged for backward compatibility:
-        python3 extract_skills.py --trace agent_traces/<file>.json
-        python3 extract_skills.py --traces agent_traces/ --only-success
-"""
+"""Extract code and notes from MineDojo traces."""
 from __future__ import annotations
 
 import argparse
@@ -59,8 +45,8 @@ def load_trace(path: Path) -> Dict[str, Any]:
 
 
 def trace_is_success(trace: Dict[str, Any]) -> bool:
-    if trace.get("final_status") == "success":
-        return True
+    if "final_status" in trace:
+        return trace["final_status"] == "success"
     final = str(trace.get("final_answer", "")).lower()
     return "status: success" in final
 
@@ -157,7 +143,7 @@ def productive_round_ids(rounds: List[RoundView]) -> List[int]:
         if reason:
             r.productive = True
             r.rationale = reason
-            kept.append(i)
+            kept.append(r.round_idx)
 
         prev_error = r.error
 
@@ -318,9 +304,6 @@ def _llm_extract_segment(
 ) -> List[Skill]:
     user_msg = _build_segment_user_msg(task, segment, analyses)
     system = EXTRACT_SYSTEM.format(existing_skills=existing_render or "(none)")
-    # paper §3.1.1 M: append the extractor feedback rules block (which lists
-    # recently-revoked / recently-disabled skill names so the extractor avoids
-    # proposing similar duds again). Empty string when M is fresh.
     if extractor_feedback_block:
         system = system + "\n\n" + extractor_feedback_block
     try:
@@ -340,19 +323,10 @@ def extract_from_trace(
     segment_size: int = 3,
     max_segments: int = 6,
     only_productive: bool = True,
+    sample_count: int = 3,
     extractor_feedback_block: str = "",
 ) -> Tuple[List[Skill], Optional[WorkflowRecord]]:
-    """Run the v2 segmented extractor against a single trace.
-
-    Returns:
-      (new_skills, workflow_record)
-
-    workflow_record is None if there's nothing reusable to log.
-
-    *extractor_feedback_block* is the rendered string from
-    `ExtractorFeedbackRules.render_for_extractor_prompt()` (paper §3.1.1 M).
-    Empty string disables the feedback block.
-    """
+    """Return extracted skills and an optional workflow record for one trace."""
     task = str(trace.get("query", "")).strip()
     if not task:
         return [], None
@@ -400,15 +374,20 @@ def extract_from_trace(
 
     all_new: Dict[str, Skill] = {}
     for seg in segments:
-        new_in_seg = _llm_extract_segment(
-            task=task, segment=seg, analyses=analyses,
-            existing_render=existing_render, llm=llm,
-            extractor_feedback_block=extractor_feedback_block,
-        )
-        for sk in new_in_seg:
-            # If the same skill name appears in multiple segments, the later
-            # version wins — typically a more refined definition.
-            all_new[sk.name] = sk
+        for sample in range(sample_count):
+            new_in_seg = _llm_extract_segment(
+                task=task, segment=seg, analyses=analyses,
+                existing_render=existing_render, llm=llm,
+                extractor_feedback_block=(
+                    f"{extractor_feedback_block}\nIndependent proposal {sample + 1}/{sample_count}. "
+                    "Propose one precise reusable skill or return NO_SKILL."
+                ),
+            )
+            for sk in new_in_seg[:1]:
+                sk.source_segments = [str(r.round_idx) for r in seg]
+                # Repeated proposals must not silently overwrite a live version.
+                if store.get(sk.name) is None:
+                    all_new.setdefault(sk.name, sk)
 
     # Build a workflow record (always — even when no new skill was extracted,
     # we still want to remember "we tried task X using these skills").
@@ -454,24 +433,7 @@ def extract_skills_into_store(
     extractor_feedback_rules: Any = None,
     **kwargs,
 ) -> Tuple[List[Skill], Optional[WorkflowRecord]]:
-    """In-process helper used by train.py.
-
-    Runs `extract_from_trace`, then commits each extracted Skill into *store*
-    and appends the workflow record. Returns whatever was extracted so the
-    caller can log per-task metrics.
-
-    paper §3.1.7 alignment:
-      - ``as_pending=True`` (default): new skills enter via
-        :py:meth:`SkillStore.add_pending` so the retriever cannot see them
-        until macro evidence (or fast-path reuse evidence) promotes them.
-      - ``current_round`` is stamped on each Skill's ``extracted_at_round``
-        field so revoke / promote bookkeeping has the lineage.
-
-    paper §3.1.1 M:
-      - ``extractor_feedback_rules`` is an :class:`ExtractorFeedbackRules`-like
-        object (or any object exposing ``render_for_extractor_prompt() -> str``).
-        ``None`` disables the feedback block entirely.
-    """
+    """Add extracted skills and their source workflow to the store."""
     # Pull off the feedback block if any. Doing this here (not in
     # extract_from_trace) keeps extract_from_trace's contract small.
     feedback_block = ""
@@ -494,17 +456,15 @@ def extract_skills_into_store(
         if source_task_id and not sk.source_task_id:
             sk.source_task_id = source_task_id
 
-    # Commit
+    # Seed the bundle using actual source indices, including query-only gaps.
+    from .bundle_cases import build_initial_bundle
     for sk in new_skills:
+        sk.bundle = build_initial_bundle(
+            sk, source_trace=trace, source_round_indices=[int(i) for i in sk.source_segments],
+        )
         existing = store.get(sk.name)
         if existing is not None:
-            # The name collides with an existing skill (active/pending/etc.).
-            # Honor the legacy semantics: this is an *update*, not a new
-            # candidate, so go through `add()` to push the old version onto
-            # history. Status of `existing` is preserved.
-            store.add(sk)
-            cur = store.get(sk.name)
-            print(f"    updated: [{sk.kind}] {sk.name} v{existing.version}→v{cur.version}")
+            continue
         elif as_pending:
             store.add_pending(sk)
             print(f"    added (pending): [{sk.kind}] {sk.name}")

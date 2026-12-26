@@ -1,35 +1,4 @@
-"""skill_refiner.py — paper §3.1.6 / Algo 4 Refiner role.
-
-Per-skill LLM refine call invoked by Micro Maintenance when:
-  * a strong-credit skill needs pre-refinement (paper Algo 4 ShouldPreRefine), or
-  * the bundle test fails and we have repair budget left.
-
-Decision space (mirrors reference):
-
-  keep          — leave the skill unchanged
-  refine_minor  — patch code/interface, keep version_kind="minor"
-  refine_major  — same but signal a breaking change (bumps via store.add)
-  disable       — give up; mark the skill disabled
-
-Plus the **strong-harmful fallback** from reference's
-``_fallback_scope_refine_payload_for_strong_harm``: if the LLM returns
-``keep`` but the credit is strongly harmful, override to ``refine_minor``
-with a ``retrieval_guard`` metadata patch that narrows where the skill is
-considered for retrieval. This handles the LLM's tendency to be too
-conservative on bad skills.
-
-Public surface:
-
-    decision = refine_skill_llm(
-        artifact=skill,
-        failed_cases=test_result.failed_cases,
-        credit_context=credit.for_skill(name),
-        dependency_neighborhood=store.neighbors(name),
-        refinement_history=skill.refinement_history,
-    )
-    # decision.action: "keep" | "refine_minor" | "refine_major" | "disable"
-    # decision.new_skill: Skill (only set for refine_*)
-"""
+"""Propose a skill revision from credit and failed regression cases."""
 from __future__ import annotations
 
 import copy
@@ -104,17 +73,11 @@ def refine_skill_llm(
     dependency_neighborhood: Sequence[Skill],
     refinement_history: Sequence[Dict[str, Any]],
     llm_client: Optional[LLMClient] = None,
+    role_rules: str = "",
     timeout: int = 180,
     enable_llm: Optional[bool] = None,
 ) -> RefineDecision:
-    """paper §3.1.6 Algo 4 Refiner.
-
-    If LLM is disabled (env ``REFINER_ENABLE_LLM=0``) or the call fails,
-    falls back to a deterministic decision:
-      * if there are failed_cases → ``disable`` (we can't fix it without LLM)
-      * otherwise → ``keep``
-    Plus the strong-harmful guard fires regardless of LLM availability.
-    """
+    """Return a decision to keep, revise or disable a skill."""
     if enable_llm is None:
         enable_llm = os.environ.get("REFINER_ENABLE_LLM", "1").strip() != "0"
 
@@ -127,6 +90,7 @@ def refine_skill_llm(
             client = llm_client or _default_llm_client(timeout=timeout)
             decision = _llm_refine(
                 client=client,
+                role_rules=role_rules,
                 artifact=artifact,
                 failed_cases=failed_cases,
                 credit_context=credit_context,
@@ -285,6 +249,7 @@ No prose outside the JSON. No markdown fences.
 def _llm_refine(
     *,
     client: LLMClient,
+    role_rules: str = "",
     artifact: Skill,
     failed_cases: Sequence[BundleCase],
     credit_context: Optional[CreditEvent],
@@ -298,7 +263,7 @@ def _llm_refine(
         dependency_neighborhood=dependency_neighborhood,
         refinement_history=refinement_history,
     )
-    response = client.generate(system=REFINER_SYSTEM, user=user_msg, tag="refine")
+    response = client.generate(system=REFINER_SYSTEM + "\n" + role_rules, user=user_msg, tag="refine")
     payload = _parse_refine_json(response)
     if payload is None:
         return RefineDecision(

@@ -1,31 +1,8 @@
 #!/usr/bin/env python3
-"""test.py — evaluate MineDojo tasks with or without a frozen HiSME store.
+"""Evaluate MineDojo tasks without skills or with a frozen active store.
 
-Modes:
-  --mode noskill   : DYNAMIC_NO_SKILLS=1, no skill retrieval
-  --mode evolve    : pass --store-path <frozen evolve store>, paper §3
-                     SkillEvolvingRetriever active, NO extraction/credit/
-                     micro/macro (pure inference)
-
-The only difference is what the subprocess sees as its retriever.
-
-Uses --keys to split workers across multiple API keys.
-
-USAGE (noskill test):
-  python -m minedojo_code.run.test --mode noskill --category all \\
-      --rounds 50 --wall-time 45 --workers 15 \\
-      --keys "KEY_A,KEY_B" \\
-      --api-urls "http://127.0.0.1:10003,...,http://127.0.0.1:10007" \\
-      --experiment noskill_test_v1
-
-USAGE (HiSME test with frozen skill store):
-  python -m minedojo_code.run.test --mode evolve --category all \\
-      --rounds 50 --wall-time 45 --workers 15 \\
-      --keys "KEY_A,KEY_B" \\
-      --api-urls "http://127.0.0.1:10003,...,http://127.0.0.1:10007" \\
-      --store-path skills_store_v3_postfix3.json \\
-      --experiment evolve_test_v1
-
+Use --mode noskill or --mode evolve --store-path PATH. Configure the model
+and its credentials through the environment in both modes.
 """
 from __future__ import annotations
 
@@ -50,7 +27,9 @@ sys.path.insert(0, str(ROOT))
 
 from minedojo_code.run.train import (  # noqa: E402
     CircuitBreaker,
+    RESULTS_DIR,
     load_existing_summary,
+    save_summary,
     run_one_task,
 )
 
@@ -69,27 +48,9 @@ def _parse_trace(trace_path: Optional[str]) -> Dict[str, Any]:
         return out
     out["rounds_recorded"] = len(t.get("steps") or [])
     out["token_usage"] = t.get("token_usage") or {}
+    out["env_steps"] = sum(int((s.get("execution") or {}).get("steps_used", 0)) for s in t.get("steps", []))
     out["final_status"] = str(t.get("final_status") or "")
     return out
-
-
-def _parse_env_steps(case_dir: Path) -> int:
-    log_dir = case_dir / "dynamic_logs"
-    if not log_dir.exists():
-        return 0
-    total = 0
-    for p in sorted(log_dir.glob("dynamic_run_*.jsonl")):
-        try:
-            with p.open("r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    total += int(d.get("steps_used") or 0)
-        except Exception:
-            continue
-    return total
 
 
 # ── round metrics ──────────────────────────────────────────────────────────
@@ -122,10 +83,9 @@ def run_test(args: argparse.Namespace) -> int:
     from minedojo_code.run.tasks import TEST_CATEGORIES
 
     tasks = list(TEST_CATEGORIES.get(args.category, TEST_CATEGORIES["all"]))
+    tasks = tasks[args.start:]
     if args.limit > 0:
         tasks = tasks[:args.limit]
-    if args.start > 0:
-        tasks = tasks[args.start:]
     if not tasks:
         print("[test_eval] no tasks selected, abort")
         return 1
@@ -137,7 +97,7 @@ def run_test(args: argparse.Namespace) -> int:
     keys = [k.strip() for k in args.keys.split(",") if k.strip()]
     if not keys:
         # Fallback to env
-        k = os.environ.get("OPENAI_API_KEY", "")
+        k = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
         if k:
             keys = [k]
         else:
@@ -150,7 +110,7 @@ def run_test(args: argparse.Namespace) -> int:
     elif args.api_url:
         api_urls = [args.api_url]
     else:
-        api_urls = ["http://127.0.0.1:10003"]
+        api_urls = [os.getenv("MINEDOJO_API_URL", "http://127.0.0.1:10000")]
 
     print(f"[test_eval] keys={len(keys)} per_key={per_key} "
           f"api_urls={len(api_urls)} ({', '.join(api_urls)})")
@@ -190,16 +150,37 @@ def run_test(args: argparse.Namespace) -> int:
 
     # ── output paths ───────────────────────────────────────────────────────
     experiment_name = args.experiment or f"{args.mode}_test_v1"
-    results_dir = ROOT / "results"
+    results_dir = RESULTS_DIR
     results_dir.mkdir(parents=True, exist_ok=True)
     summary_path = results_dir / f"{experiment_name}.json"
     cases_root = results_dir / experiment_name / "cases"
     cases_root.mkdir(parents=True, exist_ok=True)
 
+    if store_path:
+        from minedojo_code.skill_evolving.skill_manager.skill_store import SkillStore
+        frozen = cases_root.parent / "frozen_store.json"
+        if summary_path.exists() and not args.fresh and not frozen.exists():
+            raise ValueError("Missing frozen snapshot. Use --fresh to restart evaluation.")
+        if args.fresh or not summary_path.exists():
+            snapshot = SkillStore.load(store_path)
+            for skill in snapshot.skills:
+                if skill.status != "active" or skill.stale:
+                    snapshot.remove(skill.name)
+            snapshot.save(frozen)
     # ── resume ─────────────────────────────────────────────────────────────
     prev_summary = load_existing_summary(summary_path) if not args.fresh else None
     done_keys_set = set()
+    run_config = {
+        "model": args.model or os.getenv("OPENAI_MODEL") or os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6",
+        "rounds": args.rounds, "wall_time": args.wall_time,
+    }
     if prev_summary:
+        if (prev_summary.get("run_config") != run_config
+                or prev_summary.get("mode") != args.mode or prev_summary.get("category") != args.category
+                or prev_summary.get("store_path") != (str(store_path) if store_path else None)
+                or prev_summary.get("epochs") != args.epochs
+                or prev_summary.get("task_ids") != [t["task_id"] for t in tasks]):
+            raise ValueError("Evaluation configuration changed. Use a new experiment or --fresh.")
         for r in prev_summary.get("rounds", []):
             try:
                 done_keys_set.add((int(r["epoch"]), str(r["task_id"])))
@@ -210,9 +191,12 @@ def run_test(args: argparse.Namespace) -> int:
     summary: Dict[str, Any] = prev_summary or {
         "experiment_name": experiment_name,
         "experiment_kind": f"test_eval_{args.mode}",
+        "run_config": run_config,
         "mode": args.mode,
         "category": args.category,
         "n_tasks": len(tasks),
+        "task_ids": [t["task_id"] for t in tasks],
+        "epochs": args.epochs,
         "store_path": str(store_path) if store_path else None,
         "api_urls": api_urls,
         "rounds": [],
@@ -255,9 +239,6 @@ def run_test(args: argparse.Namespace) -> int:
             slot_counter += 1
 
     print(f"[test_eval] dispatch {len(jobs)} job(s) over {args.workers} workers")
-    if not jobs:
-        print("[test_eval] nothing to do (all done)")
-        return 0
 
     # ── parallel execution ─────────────────────────────────────────────────
     summary_lock = threading.Lock()
@@ -269,7 +250,7 @@ def run_test(args: argparse.Namespace) -> int:
         case_dir = cases_root / f"ep{job.ep:02d}_{job.round_idx:03d}_{safe_tid}"
 
         print(f"[test_eval] → [{job.round_idx:03d}] {t['task_id'][:45]} "
-              f"(key=...{job.key[-6:]}, url={job.api_url})",
+              f"(url={job.api_url})",
               flush=True)
 
         result = run_one_task(
@@ -285,12 +266,13 @@ def run_test(args: argparse.Namespace) -> int:
             retry_wait=300.0,
             fast_fail_seconds=args.fast_fail_seconds,
             case_label=f"ep{job.ep}/{job.round_idx}/{args.mode}",
-            store_path_override=store_path,  # None for noskill, Path for evolve
+            store_path_override=frozen if store_path else None,
+            held_out=True,
             api_key_override=job.key,
         )
 
         trace_info = _parse_trace(result.get("trace_path"))
-        env_steps = _parse_env_steps(case_dir)
+        env_steps = trace_info.get("env_steps", 0)
 
         # Parse skills used from trace (only relevant for evolve mode)
         skills_used = []
@@ -324,10 +306,7 @@ def run_test(args: argparse.Namespace) -> int:
         with summary_lock:
             summary["rounds"].append(asdict(rm))
             summary["rounds"].sort(key=lambda r: int(r.get("round_idx", 0)))
-            summary_path.write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            save_summary(summary_path, summary)
 
         tag = "SUCCESS" if rm.success else "FAIL"
         print(f"[test_eval]   ✓ [{job.round_idx:03d}] [{tag}] {t['task_id'][:40]} "
@@ -360,7 +339,12 @@ def run_test(args: argparse.Namespace) -> int:
     n = len(rounds_data)
     succ = sum(1 for r in rounds_data if r.get("success"))
     summary["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    summary["success_rate"] = (succ / n) if n else 0.0
+    summary["complete"] = n == len(tasks) * args.epochs
+    summary["success_rate"] = succ / n if n and summary["complete"] else None
+    for field in ("rounds_recorded", "env_steps_total"):
+        summary[f"avg_{field}"] = sum(r.get(field, 0) for r in rounds_data) / n if n else None
+    for field in ("prompt_tokens", "completion_tokens"):
+        summary[field] = sum((r.get("token_usage") or {}).get(field, 0) for r in rounds_data)
     summary["avg_duration_s"] = (
         sum(r.get("duration_s", 0) for r in rounds_data) / n
     ) if n else 0.0
@@ -368,9 +352,11 @@ def run_test(args: argparse.Namespace) -> int:
     summary["total_tokens"] = sum(
         (r.get("token_usage") or {}).get("total_tokens", 0) for r in rounds_data
     )
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
+    save_summary(summary_path, summary)
 
+    if not summary["complete"]:
+        print(f"Incomplete evaluation ({n}/{len(tasks) * args.epochs}). Resume to finish.", file=sys.stderr)
+        return 1
     print("\n" + "=" * 70)
     print(f"[test_eval] DONE  mode={args.mode}  experiment={experiment_name}")
     print(f"  tasks              : {n}")
@@ -392,11 +378,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--mode", required=True, choices=["noskill", "evolve"],
                    help="noskill = no skills; evolve = HiSME frozen store retrieval")
-    p.add_argument("--category", default="all")
+    p.add_argument("--category", choices=["all", "harvest", "techtree"], default="all")
     p.add_argument("--epochs", type=int, default=1)
-    p.add_argument("--rounds", type=int, default=50)
-    p.add_argument("--wall-time", type=int, default=45)
-    p.add_argument("--workers", type=int, default=10)
+    p.add_argument("--rounds", type=int, default=100)
+    p.add_argument("--wall-time", type=int, default=60)
+    p.add_argument("--workers", type=int, default=1)
     p.add_argument("--keys", default="",
                    help="Comma-separated API keys (round-robined across jobs)")
     p.add_argument("--api-url", default="")

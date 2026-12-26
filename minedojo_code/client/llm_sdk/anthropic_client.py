@@ -13,7 +13,7 @@ Exposes the SAME public surface as ``LLMClient``:
   * ``last_reply``
 
 The model name is automatically translated: gateway aliases like
-``claude-sonnet-4-6-thinking`` are mapped to ``claude-sonnet-4-5`` (the
+``claude-sonnet-4-6-thinking`` are mapped to ``claude-sonnet-4-6`` (the
 latest publicly-released Sonnet on Anthropic native at time of writing).
 The ``thinking`` block is enabled when the gateway alias contained
 ``-thinking`` or when env var ``ANTHROPIC_THINKING_BUDGET > 0``.
@@ -33,12 +33,10 @@ from .token_stats import GLOBAL_TOKEN_STATS
 # Map gateway-style aliases to actual Anthropic model identifiers.
 _MODEL_ALIASES = {
     "claude-sonnet-4-6-thinking": "claude-sonnet-4-6",
-    # claude-sonnet-4-6 passes through unchanged (verified 2026-05-23)
     "claude-sonnet-4": "claude-sonnet-4-20250514",
-    "claude-opus-4-6": "claude-opus-4-5",
 }
 
-_DEFAULT_MODEL = "claude-sonnet-4-5"
+_DEFAULT_MODEL = "claude-sonnet-4-6"
 _API_URL = "https://api.anthropic.com/v1/messages"
 _API_VERSION = "2023-06-01"
 _RETRYABLE_HTTP = {429, 500, 502, 503, 504, 529}
@@ -48,10 +46,10 @@ def _resolve_model(model: Optional[str]) -> tuple[str, bool]:
     """Return (anthropic_model_id, thinking_enabled).
 
     A model like ``claude-sonnet-4-6-thinking`` resolves to
-    ``("claude-sonnet-4-5", thinking=True)``.
+    ``("claude-sonnet-4-6", thinking=True)``.
     """
     if not model:
-        return _DEFAULT_MODEL, True  # default thinking on for our use case
+        return _DEFAULT_MODEL, False
     raw = model.strip()
     thinking = raw.endswith("-thinking")
     base = raw[: -len("-thinking")] if thinking else raw
@@ -251,6 +249,7 @@ class AnthropicClient:
         completion = int(usage.get("output_tokens") or 0)
         cache_read = int(usage.get("cache_read_input_tokens") or 0)
         cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+        prompt += cache_read + cache_create
         self.last_usage = {
             "prompt_tokens": prompt,
             "completion_tokens": completion,

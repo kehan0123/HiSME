@@ -1,27 +1,8 @@
 #!/usr/bin/env python3
-"""train.py — HiSME MineDojo training loop.
+"""Evolve a MineDojo skill store and optionally evaluate a frozen copy.
 
-Schedule per task:
-  1. retrieve relevant skills (TF-IDF over the local SkillStore)        # via .env path
-  2. run the CodeAct client in a subprocess
-  3. read the latest trace, extract skills *in-process* into the same
-     SkillStore so the next task can see them immediately
-  4. test_stale_skills() to roll back any broken upgrades                # cheap, no env
-  5. record a RoundMetrics entry; persist store + summary to disk        # crash-safe
-
-Resume:
-  Re-running with the same --experiment will skip task_ids that already have
-  a completed round in results/<experiment>.json (so you can ctrl-C and
-  continue without redoing finished work).
-
-Usage:
-    python -m minedojo_code.run.train --category all --epochs 1
-    python -m minedojo_code.run.train --category harvest --limit 1 --dry-run
-
-Outputs:
-    results/<experiment>.json   — full RoundMetrics list + summary
-    skills_store.json           — evolved store (path comes from .env)
-    agent_traces/*.json         — per-task traces (untouched)
+Run python -m minedojo_code.run.train --dry-run to inspect the schedule.
+Results, snapshots and case traces live under results/minedojo by default.
 """
 from __future__ import annotations
 
@@ -41,7 +22,7 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE_ROOT = ROOT.parent
 PROJECT_ROOT = PACKAGE_ROOT.parent
 TRACE_DIR = ROOT / "agent_traces"
-RESULTS_DIR = ROOT / "results"
+RESULTS_DIR = Path(os.getenv("TE_RESULTS_DIR", "results")).resolve() / "minedojo"
 
 
 # ── .env loader (parity with extract_skills.py) ──────────────────────────────
@@ -63,6 +44,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(ROOT))
 
+from minedojo_code.client.llm_sdk import GLOBAL_TOKEN_STATS, build_llm_client
 from minedojo_code.skill_evolving.skill_manager.skill_store import SkillStore  # noqa: E402
 from minedojo_code.skill_evolving.skill_manager.tester import test_stale_skills  # noqa: E402
 from minedojo_code.skill_evolving.extract_skills import (  # noqa: E402
@@ -72,7 +54,6 @@ from minedojo_code.skill_evolving.extract_skills import (  # noqa: E402
     productive_round_ids,
 )
 
-# paper §3 alignment modules
 from minedojo_code.skill_evolving.credit_assigner import assign_credit, retrieved_or_used_skills  # noqa: E402
 from minedojo_code.skill_evolving.bundle_cases import (  # noqa: E402
     build_focused_bundle_cases,
@@ -98,14 +79,7 @@ def _build_trace_segments(
     task_id: str,
     current_round: int,
 ):
-    """paper Algo 1 line 181: ExtractTraceSegments(trace).
-
-    Each productive round becomes a SegmentNode whose text is the
-    concatenation of the round's obs / code / exec_log so the OverlapGraph
-    can wire lexical / tool edges to skill nodes that share the same
-    operations. Tools are extracted from controller.<x>(...) calls in the
-    code body.
-    """
+    """Group productive rounds into trace segments for the overlap graph."""
     from minedojo_code.skill_evolving.overlap_graph import SegmentNode
     import re as _re
 
@@ -121,6 +95,7 @@ def _build_trace_segments(
             continue
         text_parts: List[str] = []
         tools: set = set()
+        errors = []
         for idx in chunk:
             if idx >= len(steps):
                 continue
@@ -131,6 +106,8 @@ def _build_trace_segments(
                 exec_block = {}
             code = str(exec_block.get("code") or "")
             log = str(exec_block.get("exec_log") or "")[:200]
+            if exec_block.get("error"):
+                errors.append(str(exec_block["error"])[:300])
             text_parts.append(f"obs: {obs}")
             text_parts.append(f"code: {code[:600]}")
             text_parts.append(f"log: {log}")
@@ -139,8 +116,9 @@ def _build_trace_segments(
         if not text_parts:
             continue
         segments.append(SegmentNode(
-            segment_id=f"{task_id}::r{chunk[0]}-{chunk[-1]}",
-            text=" ".join(text_parts),
+            segment_id=f"{task_id}::{current_round}::r{chunk[0]}-{chunk[-1]}",
+            text=" ".join([*text_parts, *errors]),
+            metadata={"error": " ".join(errors)},
             tools=tools,
             source_task_id=task_id,
         ))
@@ -200,7 +178,6 @@ class RoundMetrics:
     skills_used: int                # = verify_skills_used or learn_skills_used
     skills_total: int               # = skills_total_after
     total_rounds_attempted: int     # = verify_rounds_recorded or learn_rounds_recorded
-    # ── paper §3 alignment additions (default = "") ───────────────────────
     relevant_skills: List[str] = field(default_factory=list)
     injected_skills: List[str] = field(default_factory=list)
     credit_events: List[Dict[str, Any]] = field(default_factory=list)
@@ -219,7 +196,9 @@ class RoundMetrics:
 
 
 def load_tasks(category: str, *, split: str = "train") -> List[Dict[str, Any]]:
-    from minedojo_code.run.tasks import TRAIN_CATEGORIES, TEST_CATEGORIES
+    from minedojo_code.run.tasks import TRAIN_CATEGORIES, TEST_CATEGORIES, DEP25_TASKS
+    if category == "dep25" and split == "train":
+        return list(DEP25_TASKS)
 
     CATEGORIES = TEST_CATEGORIES if split == "test" else TRAIN_CATEGORIES
     if category not in CATEGORIES:
@@ -239,8 +218,8 @@ def latest_trace_path() -> Optional[Path]:
 
 
 def trace_is_success(trace: Dict[str, Any]) -> bool:
-    if trace.get("final_status") == "success":
-        return True
+    if "final_status" in trace:
+        return trace["final_status"] == "success"
     final = str(trace.get("final_answer", "")).lower()
     return "status: success" in final
 
@@ -262,6 +241,7 @@ def run_one_task(
     case_label: str = "",
     store_path_override: Optional[Path] = None,
     api_key_override: Optional[str] = None,
+    held_out: bool = False,
 ) -> Dict[str, Any]:
     """Spawn the CodeAct client with retry/circuit-breaker handling,
     and a per-case dir so trace lookups don't pick up stale files.
@@ -287,23 +267,8 @@ def run_one_task(
 
     label = case_label or task_id
     max_attempts = max(1, int(max_retries) + 1)
-    # Hard subprocess wall time. Default derived from wall_time_s (in minutes;
-    # the dynamic_client agent's per-LLM-round budget) — we give it 1.3× of
-    # `wall_time_s * rounds` for soft margin, capped at 90 min so
-    # RNG-bound tasks (apple_forest, glass smelt) don't burn 6h on retries.
-    if subprocess_timeout_s and subprocess_timeout_s > 0:
-        subproc_timeout = int(subprocess_timeout_s)
-    else:
-        # User policy: round 50 (or args.rounds) is the ONLY hard cap.
-        # Subprocess timeout is just a sanity net (e.g. agent infinite-loop in
-        # Python that doesn't hit env). Set to 6h — plenty of headroom for any
-        # reasonable round budget × per-execute wall-time. Env override still
-        # honored for ablations.
-        env_override = os.environ.get("EVOLVE_SUBPROCESS_TIMEOUT_SEC", "").strip()
-        if env_override.isdigit():
-            subproc_timeout = int(env_override)
-        else:
-            subproc_timeout = 6 * 60 * 60   # 6h sanity net (round 50 caps real work)
+    # The round budget limits the task. This separate guard catches hung workers.
+    subproc_timeout = int(subprocess_timeout_s or os.getenv("EVOLVE_SUBPROCESS_TIMEOUT_SEC") or 21600)
     attempts: List[Dict[str, Any]] = []
     success = False
     duration_s = 0.0
@@ -338,7 +303,10 @@ def run_one_task(
             str(PROJECT_ROOT) if not pythonpath
             else str(PROJECT_ROOT) + os.pathsep + pythonpath
         )
-        env.setdefault("OPENAI_MODEL", "claude-sonnet-4-5")
+        env["DYNAMIC_TASK_ID"] = task_id
+        if held_out:
+            env["SKILL_RETRIEVE_ACTIVE_ONLY"] = "1"
+        env.setdefault("OPENAI_MODEL", os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6")
         env.setdefault("OPENAI_TEMPERATURE", "0")
         env.setdefault("OPENAI_TIMEOUT", "240")
         env.setdefault("OPENAI_MAX_RETRIES", "5")
@@ -358,16 +326,9 @@ def run_one_task(
         if store_path_override is not None:
             env["SKILL_LOCAL_STORE_JSON"] = str(store_path_override)
         if api_key_override:
-            # Vendor-aware injection. Anthropic native keys start with
-            # sk-ant- and want the native API + a real model name; the
-            # gateway model alias "claude-sonnet-4-6-thinking" doesn't
-            # exist on Anthropic native, so we override OPENAI_MODEL too.
-            # OPENAI_API_BASE is left intact; AnthropicClient ignores it.
             env["OPENAI_API_KEY"] = api_key_override
-            if api_key_override.startswith("sk-ant-"):
-                env["OPENAI_MODEL"] = os.environ.get(
-                    "ANTHROPIC_MODEL_OVERRIDE", "claude-sonnet-4-5")
 
+        previous = {path: path.stat().st_mtime_ns for path in trace_dir.glob("agent_trace_*.json")}
         t0 = time.time()
         timed_out = False
         if process_log is not None:
@@ -397,11 +358,10 @@ def run_one_task(
                 print("[evolve] task wall timeout (2h)", flush=True)
         duration_s = round(time.time() - t0, 1)
 
-        # Find the trace this attempt produced
-        if case_dir is not None:
-            trace_path = latest_file_in(trace_dir, "agent_trace_*.json")
-        else:
-            trace_path = latest_trace_path()
+        # A crash before trace creation must never reuse an earlier run's data.
+        fresh = [path for path in trace_dir.glob("agent_trace_*.json")
+                 if previous.get(path) != path.stat().st_mtime_ns]
+        trace_path = max(fresh, key=lambda path: path.stat().st_mtime_ns, default=None)
 
         attempt_success = False
         rounds_recorded = 0
@@ -458,6 +418,10 @@ def run_one_task(
         elif not transient:
             break
 
+    if trace_path is None:
+        raise RuntimeError(f"{label} did not produce a trace (exit {exit_code}). See {process_log}")
+    if load_trace(trace_path).get("final_status") in {"error", "interrupted"}:
+        raise RuntimeError(f"{label} interrupted or errored. See {process_log}")
     return {
         "task_id": task_id,
         "exit_code": exit_code,
@@ -557,22 +521,23 @@ class CircuitBreaker:
 def load_existing_summary(path: Path) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(summary, dict) or not isinstance(summary.get("rounds"), list):
+        raise ValueError(f"Invalid experiment summary: {path}")
+    return summary
+
+
+def save_summary(path: Path, summary: Dict[str, Any]) -> None:
+    """Keep the last readable summary if writing a new one is interrupted."""
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as out:
+        json.dump(summary, out, ensure_ascii=False, indent=2)
+    Path(out.name).replace(path)
 
 
 def already_done_keys(summary: Optional[Dict[str, Any]], *, retry_failed: bool = False) -> set:
-    """Return the set of (epoch, task_id) tuples to skip on resume.
-
-    By default we skip anything that has *any* recorded round (preserves
-    historical behaviour: nothing already on disk gets re-run).  With
-    retry_failed=True we only skip success cases — failed/transient
-    rounds are eligible for re-execution but the prior success rounds
-    are NEVER re-run (we don't want to overwrite a success with a
-    transient failure on a flaky network).
-    """
+    """Return completed epoch and task pairs to skip when resuming."""
     if not summary:
         return set()
     done = set()
@@ -606,9 +571,8 @@ def run_train(args: argparse.Namespace) -> int:
 
     experiment_name = args.experiment or f"hisme_minedojo_{args.category}_{args.epochs}ep"
     summary_path = RESULTS_DIR / f"{experiment_name}.json"
-    if getattr(args, "store_path", ""):
-        os.environ["SKILL_LOCAL_STORE_JSON"] = args.store_path
-    store_path = Path(os.environ.get("SKILL_LOCAL_STORE_JSON", str(ROOT / "skills_store.json"))).resolve()
+    store_path = Path(args.store_path or os.getenv("SKILL_LOCAL_STORE_JSON")
+                      or RESULTS_DIR / experiment_name / "skills_store.json").resolve()
 
     # Per-experiment cases dir under results/ — keeps each task's trace +
     # process.log isolated so retries / concurrent runs don't pollute each
@@ -617,9 +581,12 @@ def run_train(args: argparse.Namespace) -> int:
     cases_root.mkdir(parents=True, exist_ok=True)
 
     # Resume
-    prev_summary = load_existing_summary(summary_path)
+    prev_summary = None if args.fresh else load_existing_summary(summary_path)
     done_keys = already_done_keys(prev_summary, retry_failed=args.retry_failed)
     if prev_summary and not args.fresh:
+        if (prev_summary.get("task_ids") != [t["task_id"] for t in tasks]
+                or prev_summary.get("store_path") != str(store_path) or not store_path.is_file()):
+            raise ValueError("Training split or store changed. Use a new experiment or --fresh.")
         if args.retry_failed:
             n_total = sum(1 for r in prev_summary.get("rounds", []))
             n_success = len(done_keys)
@@ -628,7 +595,14 @@ def run_train(args: argparse.Namespace) -> int:
         else:
             print(f"[evolve] resuming from {summary_path} ({len(done_keys)} rounds already done)")
 
-    store = SkillStore.load(store_path)
+    os.environ["SKILL_LOCAL_STORE_JSON"] = str(store_path)
+    if args.model:
+        os.environ["OPENAI_MODEL"] = args.model
+    elif os.getenv("ANTHROPIC_MODEL"):
+        os.environ.setdefault("OPENAI_MODEL", os.environ["ANTHROPIC_MODEL"])
+    if not args.dry_run and not (os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY")):
+        raise ValueError("Set OPENAI_API_KEY or ANTHROPIC_API_KEY before training")
+    store = SkillStore() if args.fresh else SkillStore.load(store_path)
     print(f"[evolve] starting | tasks={len(tasks)} epochs={args.epochs} "
           f"rounds/task={args.rounds} model={args.model or '(env)'}")
     print(f"[evolve] store path: {store_path} ({len(store)} skills, "
@@ -639,95 +613,62 @@ def run_train(args: argparse.Namespace) -> int:
           f"retry_wait={args.retry_wait}s fast_fail<{args.fast_fail_seconds}s "
           f"breaker={args.breaker_threshold}@{args.breaker_cooldown}s")
 
-    # paper §3 alignment state (paper §3.1.1 M / §3.1.3 W).
-    # M is rebuilt from prev_summary if present so resume keeps feedback rules.
-    extractor_feedback = ExtractorFeedbackRules.from_dict(
-        (prev_summary or {}).get("extractor_feedback") or {}
-    )
-    macro_window = MaintenanceWindow(window_idx=0)
-    if prev_summary:
-        macro_window.window_idx = int(
-            (prev_summary.get("macro_windows") or [{"window_idx": -1}])[-1].get("window_idx", -1)
-        ) + 1
-    macro_step = max(1, int(os.environ.get("EVOLVE_MACRO_STEP", "10")))
-    print(f"[evolve] paper §3   : K_macro={macro_step} "
-          f"(M revoked={len(extractor_feedback.recently_revoked)} "
-          f"disabled={len(extractor_feedback.recently_disabled)})")
+    saved = (prev_summary or {}).get("role_feedback", {})
+    banks = {}
+    for role in ("extractor", "refactorer", "refiner"):
+        legacy = (prev_summary or {}).get("extractor_feedback", {}) if role == "extractor" else {}
+        banks[role] = ExtractorFeedbackRules.from_dict({**saved.get(role, legacy), "role": role})
+    extractor_feedback = banks["extractor"]
+    macro_window = MaintenanceWindow(window_idx=len((prev_summary or {}).get("macro_windows", [])))
+    macro_step = max(1, int(os.getenv("EVOLVE_MACRO_STEP", "5")))
+    from minedojo_code.skill_evolving.overlap_graph import OverlapGraph
+    from minedojo_code.skill_evolving.refactor import build_clique_refactor_hook
 
-    # paper §3.1.2 G — Heterogeneous Overlap Graph. Trace segments + active
-    # + pending skill nodes, with lexical/embedding/tool edges. Drives the
-    # clique-based refactor in macro_maintenance (paper §3.1.8).
-    from minedojo_code.skill_evolving.overlap_graph import OverlapGraph, SegmentNode  # noqa: E402
     overlap_graph = OverlapGraph()
-    print(f"[evolve] paper §3.1.2: G initialized (heterogeneous overlap graph)")
+    if prev_summary:
+        # Recover trace context and the incomplete window on resume.
+        seen = sum(len(row.get("task_ids", [])) for row in prev_summary.get("macro_windows", []))
+        for row in prev_summary["rounds"][seen:]:
+            macro_window.add_task(task_id=row["task_id"], round_idx=row["round_idx"],
+                                  credit_events=row.get("credit_events", []))
+        for row in prev_summary["rounds"][-31:]:
+            if row.get("learn_trace_path"):
+                trace = load_trace(Path(row["learn_trace_path"]))
+                rounds = normalize_rounds(trace)
+                productive_round_ids(rounds)
+                segments = _build_trace_segments(trace=trace, rounds_norm=rounds,
+                    task_id=row["task_id"], current_round=row["round_idx"])
+                overlap_graph.incremental_update(trace_segments=segments,
+                    active_skills=store.active_skills(), pending_skills=store.pending_skills(),
+                    current_round=row["round_idx"])
 
-    # paper §3.1.5 clique refactoring (Tier-B). Off by default so the v2
-    # experiment is unaffected; opt-in via EVOLVE_REFACTOR_ENABLED=1.
-    refactor_hook = None
-    if os.environ.get("EVOLVE_REFACTOR_ENABLED", "").strip().lower() in (
-        "1", "true", "yes", "on",
-    ):
-        try:
-            from minedojo_code.skill_evolving.refactor import build_clique_refactor_hook
-            from minedojo_code.client.llm_sdk import build_llm_client
-            _refactor_threshold = float(
-                os.environ.get("EVOLVE_REFACTOR_THRESHOLD", "0.78"))
-            _refactor_max_cluster = int(
-                os.environ.get("EVOLVE_REFACTOR_MAX_CLUSTER", "5"))
-            # Use build_llm_client so sk-ant- keys auto-route to AnthropicClient.
-            _refactor_llm = build_llm_client(
-                model=os.environ.get("OPENAI_MODEL", "claude-sonnet-4-6"),
-                base_url=os.environ.get("OPENAI_API_BASE", ""),
-                api_key=os.environ.get("OPENAI_API_KEY", ""),
-                temperature=0.0,
-                timeout=int(os.environ.get("OPENAI_TIMEOUT", "240")),
-            )
+    refactor_hook = trl_llm_client = None
+    refactor_enabled = os.getenv("EVOLVE_REFACTOR_ENABLED", "1").lower() in {"1", "yes", "true", "on"}
+    meta_enabled = not args.static and extractor_feedback.llm_enabled
+    run_config = {
+        "model": os.getenv("OPENAI_MODEL", "claude-sonnet-4-6"),
+        "static": args.static, "meta_enabled": meta_enabled, "refactor_enabled": refactor_enabled,
+        "macro_step": macro_step, "candidate_count": args.candidate_sample_count,
+        "rounds": args.rounds, "shuffle": args.shuffle, "shuffle_seed": args.shuffle_seed,
+        "pipeline": args.pipeline, "skip_verify_on_success": args.skip_verify_on_success,
+    }
+    if prev_summary and prev_summary.get("run_config") != run_config:
+        raise ValueError("Training configuration changed. Use a new experiment or --fresh.")
+    print(f"[evolve] macro={macro_step} refactor={refactor_enabled} meta={meta_enabled}")
+    if not args.dry_run and (refactor_enabled or meta_enabled):
+        maintenance_client = build_llm_client(
+            model=os.getenv("OPENAI_MODEL", "claude-sonnet-4-6"),
+            base_url=os.getenv("OPENAI_API_BASE", ""),
+            api_key=os.getenv("OPENAI_API_KEY", ""),
+            temperature=0.0, timeout=int(os.getenv("OPENAI_TIMEOUT", "240")),
+        )
+        if refactor_enabled:
             refactor_hook = build_clique_refactor_hook(
-                llm_client=_refactor_llm,
-                threshold=_refactor_threshold,
-                max_cluster_size=_refactor_max_cluster,
+                llm_client=maintenance_client, role_feedback=banks["refactorer"],
+                max_cluster_size=int(os.getenv("EVOLVE_REFACTOR_MAX_CLUSTER", "5")),
             )
-            print(f"[evolve] refactor   : ENABLED "
-                  f"(threshold={_refactor_threshold}, "
-                  f"max_cluster={_refactor_max_cluster})")
-        except Exception as _exc:
-            print(f"[evolve] refactor   : init FAILED: {_exc}; "
-                  "macro will run without refactor")
-            refactor_hook = None
-    else:
-        print("[evolve] refactor   : disabled "
-              "(set EVOLVE_REFACTOR_ENABLED=1 to enable)")
-
-    # paper §3.1.8 ``Trl()`` — LLM-based extractor rule updater. Optional,
-    # opt-in via EVOLVE_TRL_LLM_ENABLED=1. We reuse the refactor LLM client
-    # if available (same gateway / Anthropic key); otherwise build a fresh
-    # one. Keeps token cost bounded by the macro step.
-    trl_llm_client = None
-    if os.environ.get("EVOLVE_TRL_LLM_ENABLED", "").strip().lower() in (
-        "1", "true", "yes", "on",
-    ):
-        try:
-            if refactor_hook is not None and "_refactor_llm" in dir():
-                trl_llm_client = _refactor_llm  # type: ignore[name-defined]
-            else:
-                from minedojo_code.client.llm_sdk import build_llm_client
-                trl_llm_client = build_llm_client(
-                    model=os.environ.get("EVOLVE_TRL_MODEL")
-                          or os.environ.get("OPENAI_MODEL", "claude-sonnet-4-6"),
-                    base_url=os.environ.get("OPENAI_API_BASE", ""),
-                    api_key=os.environ.get("OPENAI_API_KEY", ""),
-                    temperature=0.0,
-                    timeout=int(os.environ.get("OPENAI_TIMEOUT", "240")),
-                )
-            print(f"[evolve] TRL (M)    : LLM ENABLED "
-                  f"(max_rules={os.environ.get('EVOLVE_TRL_MAX_RULES', '5')})")
-        except Exception as _exc:
-            print(f"[evolve] TRL (M)    : init FAILED: {_exc}; "
-                  "falling back to statistical M")
-            trl_llm_client = None
-    else:
-        print("[evolve] TRL (M)    : statistical only "
-              "(set EVOLVE_TRL_LLM_ENABLED=1 to enable LLM Trl())")
+        if meta_enabled:
+            trl_llm_client = maintenance_client
 
     breaker = CircuitBreaker(args.breaker_threshold, args.breaker_cooldown)
 
@@ -753,11 +694,23 @@ def run_train(args: argparse.Namespace) -> int:
                 idx += 1
         return 0
 
+    if args.fresh:
+        if store_path.is_file():
+            import shutil
+            shutil.copy2(store_path, store_path.with_suffix(f".{time.time_ns()}.bak"))
+        store.save(store_path)
+
     # Live summary, append-only on rounds
     summary: Dict[str, Any] = prev_summary or {
         "experiment_name": experiment_name,
         "category": args.category,
         "task_split": "train",
+        "run_config": run_config,
+        "task_ids": [t["task_id"] for t in tasks],
+        "store_path": str(store_path),
+        "macro_step": macro_step,
+        "candidate_sample_count": args.candidate_sample_count,
+        "model": os.getenv("OPENAI_MODEL", "claude-sonnet-4-6"),
         "epochs": args.epochs,
         "n_tasks": len(tasks),
         "rounds": [],
@@ -774,6 +727,22 @@ def run_train(args: argparse.Namespace) -> int:
         done_keys = set()
 
     round_idx = len(summary["rounds"])
+    previous_usage = summary.get("maintenance_tokens", {})
+    initial_usage = GLOBAL_TOKEN_STATS.snapshot()
+
+    def record_state():
+        summary["role_feedback"] = {role: bank.to_dict() for role, bank in banks.items()}
+        snapshot = GLOBAL_TOKEN_STATS.snapshot()
+        fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+        summary["maintenance_tokens"] = {
+            k: snapshot[k] - initial_usage[k] + previous_usage.get(k, 0) for k in fields
+        }
+        summary["train_tokens"] = {
+            k: summary["maintenance_tokens"][k] + sum(
+                row.get(phase, {}).get(k, 0) for row in summary["rounds"]
+                for phase in ("learn_tokens", "verify_tokens")
+            ) for k in fields
+        }
 
     # ── pipeline state ──────────────────────────────────────────────────
     # In pipeline mode we overlap learn(N+1) with verify(N).  We don't
@@ -831,7 +800,6 @@ def run_train(args: argparse.Namespace) -> int:
         improved = (not learn_result["success"]) and verify_result["success"]
         regressed = learn_result["success"] and (not verify_skipped) and (not verify_result["success"])
 
-        # ── paper §3 alignment: credit + bundle + micro ───────────────────
         # We use the **verify trace** for credit (it reflects actual reuse of
         # the post-extract store). When verify is skipped, we use the learn
         # trace and fall back to verify_success = learn_success.
@@ -850,7 +818,6 @@ def run_train(args: argparse.Namespace) -> int:
         )
         relevant_skills = retrieved_or_used_skills(credit_trace) if credit_trace else []
 
-        # paper §3.1.5 Algo 3: Credit Assigner
         try:
             credit_report = assign_credit(
                 task=t,
@@ -861,23 +828,16 @@ def run_train(args: argparse.Namespace) -> int:
                 store=store,
             )
         except Exception as exc:
-            print(f"[evolve]   credit failed: {exc}")
-            credit_report = None
+            raise RuntimeError("credit failed") from exc
 
-        # Update reuse counters from verify trace (paper §3.1.5)
-        used_in_task: set = set()
-        if credit_trace:
-            for step in credit_trace.get("steps", []) or []:
-                for n in step.get("retrieved_skills", []) or []:
-                    used_in_task.add(n)
-        for name in used_in_task:
-            store.credit_increment(
-                name,
-                helpful=verify_success_for_credit,
-                round_idx=round_idx_local,
-            )
+        if credit_report:
+            for ev in credit_report.skill_events:
+                sk = store.get(ev.skill_name)
+                if sk is not None:
+                    ev.skill_version = sk.version
+                    store.credit_increment(ev.skill_name, judgment=ev.judgment,
+                                           used=ev.used, round_idx=round_idx_local)
 
-        # paper §3.1.5 Algo 3 lower half: build bundle cases
         bundle_cases_appended: Dict[str, List[str]] = {}
         bundle_case_summaries: List[Dict[str, Any]] = []
         if credit_report is not None and credit_trace is not None:
@@ -894,9 +854,8 @@ def run_train(args: argparse.Namespace) -> int:
                         "reason": c.reason[:160],
                     })
             except Exception as exc:
-                print(f"[evolve]   bundle case build failed: {exc}")
+                raise RuntimeError("bundle case build failed") from exc
 
-        # paper §3.1.6 Algo 4: Micro Maintenance
         micro_report: Optional[Dict[str, Any]] = None
         promotions: List[str] = []
         disablements: List[str] = []
@@ -908,14 +867,14 @@ def run_train(args: argparse.Namespace) -> int:
                     credit=credit_report,
                     credit_cases_appended=bundle_cases_appended,
                     relevant_skill_names=relevant_skills,
+                    role_rules=banks["refiner"].render_for_extractor_prompt(),
                     round_idx=round_idx_local,
                 )
                 promotions = list(micro_report.get("promotions_this_call") or [])
                 disablements = list(micro_report.get("disablements_this_call") or [])
             except Exception as exc:
-                print(f"[evolve]   micro maintenance failed: {exc}")
+                raise RuntimeError("micro maintenance failed") from exc
 
-        # Add this task to the macro window for later (Algo 5).
         if credit_report is not None:
             macro_window.add_task(
                 task_id=str(t.get("task_id") or ""),
@@ -974,7 +933,6 @@ def run_train(args: argparse.Namespace) -> int:
             skills_used=final_skills_used,
             skills_total=len(store),
             total_rounds_attempted=final_rounds_recorded,
-            # paper §3 alignment fields
             relevant_skills=list(relevant_skills),
             injected_skills=sorted(injected_set),
             credit_events=(
@@ -991,17 +949,21 @@ def run_train(args: argparse.Namespace) -> int:
             disablements_this_task=disablements,
             skill_versions_after=[[sk.name, sk.version, sk.status] for sk in store.skills],
         )
-        summary["rounds"].append(asdict(rm))
+        summary["rounds"].append({
+            **asdict(rm),
+            "learn_tokens": (learn_trace_obj or {}).get("token_usage") or {},
+            "verify_tokens": (verify_trace_obj or {}).get("token_usage") or {},
+        })
         store.save(store_path)
 
-        # paper §3.1.8 Algo 5: macro maintenance every K_macro tasks
         completed = len(summary["rounds"])
         if completed > 0 and completed % macro_step == 0:
             try:
                 macro_report = run_macro_maintenance(
                     store=store,
                     window=macro_window,
-                    extractor_feedback=extractor_feedback,
+                    extractor_feedback=None if args.static else extractor_feedback,
+                    role_feedback=None if args.static else banks,
                     refactor_hook=refactor_hook,
                     overlap_graph=overlap_graph,
                     trl_llm_client=trl_llm_client,
@@ -1018,12 +980,10 @@ def run_train(args: argparse.Namespace) -> int:
                 macro_window.clear()
                 macro_window.window_idx += 1
             except Exception as exc:
-                print(f"[evolve]   macro maintenance failed: {exc}")
+                raise RuntimeError("macro maintenance failed") from exc
 
-        summary_path.write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        record_state()
+        save_summary(summary_path, summary)
         tag = "IMPROVED" if improved else ("REGRESSED" if regressed else
               ("SUCCESS" if final_success else "FAIL"))
         print(f"[evolve]   ✓ recorded round_idx={rm.round_idx}  "
@@ -1125,20 +1085,20 @@ def run_train(args: argparse.Namespace) -> int:
             if learn_result["trace_path"]:
                 try:
                     trace = load_trace(Path(learn_result["trace_path"]))
+                    trace["source_task_id"] = t["task_id"]
                     learn_rounds_recorded = len(trace.get("steps", []))
                     rounds_norm = normalize_rounds(trace)
                     n_total = len(rounds_norm)
                     n_productive = len(productive_round_ids(rounds_norm))
-                    # paper §3.1.7: new skills enter as `pending`. paper §3.1.1
-                    # M is fed into the extractor's system prompt.
                     new_skills, _record = extract_skills_into_store(
                         trace, store,
                         segment_size=args.segment_size,
                         max_segments=args.max_segments,
                         only_productive=True,
                         as_pending=True,
+                        sample_count=args.candidate_sample_count,
                         current_round=round_idx,
-                        extractor_feedback_rules=extractor_feedback,
+                        extractor_feedback_rules=None if args.static else extractor_feedback,
                     )
                     # Build initial bundles for newly-extracted skills.
                     for new_sk in new_skills:
@@ -1149,13 +1109,12 @@ def run_train(args: argparse.Namespace) -> int:
                         for s in step.get("retrieved_skills", []) or []:
                             seen.add(s)
                     learn_skills_used = len(seen)
-                    # paper §3.1.2 / Algo 1 line 181-182: extract trace segments
                     # and feed them + active+pending skills into G.
                     try:
                         segments = _build_trace_segments(
                             trace=trace,
                             rounds_norm=rounds_norm,
-                            task_id=task["task_id"],
+                            task_id=t["task_id"],
                             current_round=round_idx,
                         )
                         graph_report = overlap_graph.incremental_update(
@@ -1173,9 +1132,9 @@ def run_train(args: argparse.Namespace) -> int:
                                 flush=True,
                             )
                     except Exception as exc:
-                        print(f"[evolve] G incremental_update failed: {exc}")
+                        raise RuntimeError("G incremental_update failed") from exc
                 except Exception as exc:
-                    print(f"[evolve] extract failed: {exc}")
+                    raise RuntimeError("extract failed") from exc
 
             # Lazy-update: rollback any broken stale skills
             try:
@@ -1318,13 +1277,13 @@ def run_train(args: argparse.Namespace) -> int:
     if pool is not None:
         pool.shutdown(wait=True)
 
-    # paper §3.1.3: "if W is not empty: MacroMaintenance(S, G, W, M)"
     if not macro_window.is_empty():
         try:
             macro_report = run_macro_maintenance(
                 store=store,
                 window=macro_window,
-                extractor_feedback=extractor_feedback,
+                extractor_feedback=None if args.static else extractor_feedback,
+                role_feedback=None if args.static else banks,
                 refactor_hook=refactor_hook,
                 overlap_graph=overlap_graph,
                 trl_llm_client=trl_llm_client,
@@ -1338,13 +1297,10 @@ def run_train(args: argparse.Namespace) -> int:
                   f"promoted={macro_report.get('promoted_pending')}")
             macro_window.clear()
         except Exception as exc:
-            print(f"[evolve]   final macro maintenance failed: {exc}")
+            raise RuntimeError("final macro maintenance failed") from exc
 
     summary["extractor_feedback"] = extractor_feedback.to_dict()
-    summary_path.write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    save_summary(summary_path, summary)
 
     # Final aggregate stats
     total = len(summary["rounds"])
@@ -1367,10 +1323,10 @@ def run_train(args: argparse.Namespace) -> int:
         sum(r.get("total_duration_s", r.get("duration_s", 0)) for r in rounds_data) / total
         if total else 0.0
     )
+    record_state()
     summary["skills_evolved"] = len(store)
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_summary(summary_path, summary)
 
-    # ── paper §3.1.9: Held-Out Evaluation (optional) ────────────────────
     if args.test_category:
         try:
             run_held_out_eval(
@@ -1383,7 +1339,7 @@ def run_train(args: argparse.Namespace) -> int:
                 breaker=breaker,
             )
         except Exception as exc:
-            print(f"[evolve] held-out eval failed: {exc}")
+            raise RuntimeError("Held-out evaluation failed") from exc
 
     print("\n" + "=" * 70)
     print(f"[evolve] DONE  experiment={experiment_name}")
@@ -1405,7 +1361,6 @@ def run_train(args: argparse.Namespace) -> int:
     return 0
 
 
-# ── Held-Out Evaluation (paper §3.1.9) ──────────────────────────────────────
 
 
 def run_held_out_eval(
@@ -1418,21 +1373,7 @@ def run_held_out_eval(
     summary_path: Path,
     breaker: "CircuitBreaker",
 ) -> None:
-    """paper §3.1.9 Held-Out Evaluation.
-
-    After training/evolve completes:
-      1. freeze the current store to a snapshot file
-      2. iterate the held-out task set
-      3. for each task, run the CodeAct client once with the frozen store as
-         SKILL_LOCAL_STORE_JSON — verify-style behavior, no learn pass,
-         no extraction, no credit assignment, no micro/macro maintenance,
-         no reuse-counter increments
-      4. write per-task results into summary["test_results"]
-
-    Why a snapshot? Even though we don't call store.save in the test loop,
-    pinning the subprocess to a frozen file (a) makes the test reproducible
-    if you re-run later, and (b) documents exactly which skills were used.
-    """
+    """Evaluate a frozen snapshot of the active skills."""
     test_tasks = load_tasks(args.test_category, split="test")
     if args.test_filter:
         test_tasks = [t for t in test_tasks if args.test_filter in t["task_id"]]
@@ -1487,14 +1428,14 @@ def run_held_out_eval(
             retry_wait=args.retry_wait,
             fast_fail_seconds=args.fast_fail_seconds,
             case_label=f"test/{idx + 1}",
+            held_out=True,
             store_path_override=frozen_snap,   # ← eval against frozen store
         )
         elapsed_s = time.time() - t0
 
-        # paper §3.1.9: eval-only — DO NOT extract, credit, mutate counters,
-        # or run micro/macro. Just record the test outcome.
         rounds_recorded = 0
         skills_used = 0
+        tr = {}
         if result.get("trace_path"):
             try:
                 tr = load_trace(Path(result["trace_path"]))
@@ -1509,6 +1450,9 @@ def run_held_out_eval(
 
         test_results["rounds"].append({
             "test_idx": idx,
+            "token_usage": tr.get("token_usage", {}),
+            "env_steps_total": sum(int((s.get("execution") or {}).get("steps_used", 0))
+                                   for s in tr.get("steps", [])),
             "task_id": t["task_id"],
             "tier": str(t.get("tier", "")),
             "success": bool(result["success"]),
@@ -1518,10 +1462,7 @@ def run_held_out_eval(
             "skills_used": skills_used,
             "trace_path": result.get("trace_path"),
         })
-        summary_path.write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        save_summary(summary_path, summary)
         print(f"[evolve]   ✓ test#{idx} {result['success']} in {elapsed_s:.1f}s "
               f"(skills_used={skills_used}, rounds={rounds_recorded})")
 
@@ -1530,13 +1471,14 @@ def run_held_out_eval(
     test_results["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     test_results["success_rate"] = (n_succ / n) if n else 0.0
     test_results["n_success"] = n_succ
+    test_results["test_tokens"] = {
+        k: sum((row.get("token_usage") or {}).get(k, 0) for row in test_results["rounds"])
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+    }
     test_results["avg_duration_s"] = (
         sum(r["duration_s"] for r in test_results["rounds"]) / n if n else 0.0
     )
-    summary_path.write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    save_summary(summary_path, summary)
     print(f"\n[evolve] HELD-OUT EVAL DONE  category={args.test_category}")
     print(f"[evolve]   success rate : {test_results['success_rate']:.1%} ({n_succ}/{n})")
     print(f"[evolve]   avg duration : {test_results['avg_duration_s']:.1f}s")
@@ -1548,39 +1490,37 @@ def run_held_out_eval(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="HiSME MineDojo training loop")
-    p.add_argument("--category", default="all", help="all | harvest | techtree")
+    p.add_argument("--category", choices=["all", "harvest", "techtree", "dep25"], default="all")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--shuffle", action="store_true",
                    help="shuffle task order each epoch (default: keep curated tier-ordered "
                         "easy→hard order so basic skills get learned first)")
     p.add_argument("--shuffle-seed", type=int, default=0,
                    help="seed for --shuffle (each epoch uses seed+epoch_idx)")
-    p.add_argument("--rounds", type=int, default=50, help="dynamic_client max rounds per task")
-    p.add_argument("--wall-time", type=int, default=45, help="server wall-time per execute")
+    p.add_argument("--rounds", type=int, default=100, help="dynamic_client max rounds per task")
+    p.add_argument("--wall-time", type=int, default=60, help="server wall-time per execute")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--filter", default="")
     p.add_argument("--model", default="")
     p.add_argument("--experiment", default="", help="output name")
     p.add_argument("--store-path", default="",
-                   help="Path to the JSON skill store (default: minedojo_code/run/skills_store.json)")
+                   help="Path to the JSON skill store (default: under the experiment directory)")
+    p.add_argument("--candidate-sample-count", type=int, default=3, choices=range(1, 11))
     p.add_argument("--segment-size", type=int, default=3)
     p.add_argument("--max-segments", type=int, default=6)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--static", action="store_true", help="Evolve skills without updating role rules")
     p.add_argument("--fresh", action="store_true",
-                   help="ignore existing summary, restart from scratch (still appends to skill store)")
+                   help="start with an empty store, graph and role rules (backs up an existing store)")
     p.add_argument("--retry-failed", action="store_true",
-                   help="when resuming, also re-run cases previously recorded as failed "
-                        "(success cases are NEVER re-run; they stay sticky)")
+                   help="Retry failed tasks when resuming.")
     p.add_argument("--skip-verify-on-success", action="store_true",
-                   help="if the learn pass already succeeded, skip the verify pass "
-                        "(saves time but loses the paired comparison)")
+                   help="Skip verification after a successful learning pass.")
     p.add_argument("--api-url", default=os.environ.get("MINEDOJO_API_URL", ""),
                    help="MineDojo API URL (default: $MINEDOJO_API_URL)")
     p.add_argument("--max-retries", type=int, default=0,
-                   help="per-task retry count for transient errors. Default 0 — "
-                        "RNG-bound MineDojo tasks (apple drop, etc.) don't get "
-                        "more reliable on retry; just costs hours. Was 2.")
+                   help="Maximum retries per task after transient errors (default 0).")
     p.add_argument("--retry-wait", type=float, default=300.0,
                    help="seconds to sleep before retrying after a transient failure")
     p.add_argument("--fast-fail-seconds", type=float, default=10.0,
@@ -1590,17 +1530,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--breaker-cooldown", type=float, default=300.0,
                    help="how long the circuit breaker pauses the run (seconds)")
     p.add_argument("--pipeline", action="store_true",
-                   help="overlap learn(N+1) with verify(N) in a 2-slot pipeline. "
-                        "verify(N) is pinned to the skill snapshot taken right after "
-                        "learn(N) extraction, so learn(N+1) can write new skills "
-                        "without affecting verify(N).")
-    # paper §3.1.9 Held-Out Evaluation
+                   help="Overlap learning on the next task with verification on a frozen snapshot.")
     p.add_argument("--test-category", default="",
-                   help="paper §3.1.9: after evolve, run a held-out task set in "
-                        "eval-only mode (no extract / credit / micro / macro / "
-                        "counter updates). The store is frozen to a snapshot file "
-                        "before the test loop starts. Pass a category name "
-                        "from the test split.")
+                   help="Evaluate the selected test category with a frozen skill library.")
     p.add_argument("--test-filter", default="",
                    help="substring filter on test task_id (default: all)")
     p.add_argument("--test-limit", type=int, default=0,

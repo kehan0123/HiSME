@@ -1,4 +1,4 @@
-"""BFCL-v3 multi-turn adapter.
+"""BFCL multi-turn adapter.
 
 This module intentionally separates the BFCL scaffold from the math-oriented
 academic executor.  It uses native tool calls, can execute them with the BFCL
@@ -60,8 +60,6 @@ from bfcl.retrieval import (
     is_engine_start_brake_skill as _is_engine_start_brake_skill,
     low_trust_turn_match_reason as _low_trust_turn_match_reason,
     query_requests_engine_start as _query_requests_engine_start,
-    task_query_text as _task_query_text,
-    turn_query_text as _turn_query_text,
 )
 from bfcl.scoring import score_bfcl_calls, score_bfcl_official
 from bfcl.tool_clients import (
@@ -453,9 +451,9 @@ class _RetrievalPolicy:
             return cloned
 
         def _predicate(artifact: SkillArtifact) -> bool:
-            if (
-                not self.allow_trial_skills
-                and _is_trial_artifact(artifact)
+            if not self.allow_trial_skills and (
+                artifact.status != "active" or artifact.stale or _is_trial_artifact(artifact)
+                or _is_pending_artifact(artifact) or _candidate_failed_promotion_gate(artifact)
             ):
                 predicate_reasons[artifact.name] = "trial_skill_disabled_for_phase"
                 return False
@@ -646,6 +644,7 @@ class _SkillInjectionPolicy:
         budget_chars: int,
         compact_chars_per_skill: int,
         task_id: str,
+        benchmark: str,
     ) -> None:
         self.mode = mode
         self.llm_config = llm_config
@@ -655,6 +654,7 @@ class _SkillInjectionPolicy:
         self.budget_chars = budget_chars
         self.compact_chars_per_skill = compact_chars_per_skill
         self.task_id = task_id
+        self.benchmark = benchmark
         self.deterministic_injector = BudgetSkillInjector(
             mode=presentation_mode,
             max_full_skills=int(os.environ.get("BFCL_SKILL_INJECTOR_MAX_FULL_SKILLS", os.environ.get("SKILL_INJECTOR_MAX_FULL_SKILLS", "0")) or "0"),
@@ -732,7 +732,7 @@ class _SkillInjectionPolicy:
                     max_selected=len(prompt_candidates),
                     budget_chars=self.budget_chars,
                     compact_chars_per_skill=self.compact_chars_per_skill,
-                    benchmark="bfcl_v3",
+                    benchmark=self.benchmark,
                     task_id=self.task_id,
                     phase="executor",
                     metadata={"turn_index": idx},
@@ -855,7 +855,7 @@ class _SkillInjectionPolicy:
                 max_selected=len(new_prompt_skills),
                 budget_chars=self.budget_chars,
                 compact_chars_per_skill=self.compact_chars_per_skill,
-                benchmark="bfcl_v3",
+                benchmark=self.benchmark,
                 task_id=self.task_id,
                 phase="executor_step_update",
                 metadata={"turn_index": turn_index},
@@ -1291,6 +1291,9 @@ async def run_bfcl_task(
         task.metadata.get("involved_classes", []),
         task.task_id,
     )
+    if execution_backend == "official" and not official_env.available:
+        reason = getattr(official_env, "_import_error", "check BFCL_OFFICIAL_UNPACK")
+        raise RuntimeError(f"Official BFCL backend unavailable: {reason}")
     env = (
         official_env
         if execution_backend in {"auto", "official"} and official_env.available
@@ -1365,6 +1368,7 @@ async def run_bfcl_task(
         gate_mode=gate_mode,
         budget_chars=injector_budget_chars,
         compact_chars_per_skill=injector_compact_chars,
+        benchmark=task.benchmark,
         task_id=task.task_id,
     )
     retrieved_by_turn: List[List[SkillArtifact]] = []
@@ -1416,7 +1420,7 @@ async def run_bfcl_task(
             make_cost_event(
                 role="injector",
                 phase="executor",
-                benchmark="bfcl_v3",
+                benchmark=task.benchmark,
                 task_id=task.task_id,
                 model=model_name or "",
                 llm_config=llm_config,
@@ -1481,6 +1485,7 @@ async def run_bfcl_task(
                     mode=presentation_mode,
                     budget_chars=injector_budget_chars,
                     compact_chars_per_skill=injector_compact_chars,
+        benchmark=task.benchmark,
                 )
                 if artifact_store
                 else "(none)"
@@ -1634,12 +1639,14 @@ async def run_bfcl_task(
                                     mode=presentation_mode,
                                     budget_chars=injector_budget_chars,
                                     compact_chars_per_skill=injector_compact_chars,
+        benchmark=task.benchmark,
                                 )
                                 added_skill_prompt = render_skill_prompt_blocks(
                                     added_prompt,
                                     mode=presentation_mode,
                                     budget_chars=injector_budget_chars,
                                     compact_chars_per_skill=injector_compact_chars,
+        benchmark=task.benchmark,
                                 )
                             prompt_frame = prompt_policy.build(
                                 skill_prompt=refreshed_prompt,
@@ -1668,7 +1675,7 @@ async def run_bfcl_task(
                                 make_cost_event(
                                     role="injector",
                                     phase="executor_step_update",
-                                    benchmark="bfcl_v3",
+                                    benchmark=task.benchmark,
                                     task_id=task.task_id,
                                     turn_index=turn_index,
                                     step_index=step,
@@ -1722,7 +1729,7 @@ async def run_bfcl_task(
                     make_cost_event(
                         role="executor",
                         phase="task_rollout",
-                        benchmark="bfcl_v3",
+                        benchmark=task.benchmark,
                         task_id=task.task_id,
                         turn_index=turn_index,
                         step_index=step,
@@ -1838,7 +1845,7 @@ async def run_bfcl_task(
         trace_dict = trace.as_dict()
         trace_dict["cost_events"] = list(cost_events)
         return BenchmarkResult(
-            benchmark="bfcl_v3",
+            benchmark=task.benchmark,
             task_id=task.task_id,
             success=False,
             score=0.0,
@@ -1891,6 +1898,8 @@ async def run_bfcl_task(
     if model_name:
         score["model_name"] = model_name
     official_check = score_bfcl_official(trace.tool_calls, task)
+    if execution_backend == "official" and official_check.get("valid") is None:
+        raise RuntimeError(f"Official BFCL scoring failed: {official_check}")
     score["official_valid"] = official_check.get("valid")
     score["official_error_type"] = official_check.get("error_type")
     score["official_check"] = official_check
@@ -1917,7 +1926,7 @@ async def run_bfcl_task(
     trace_dict = trace.as_dict()
     trace_dict["cost_events"] = trace_dict_cost_events
     return BenchmarkResult(
-        benchmark="bfcl_v3",
+        benchmark=task.benchmark,
         task_id=task.task_id,
         success=bool(score["task_success"]),
         score=float(score["call_f1"]),

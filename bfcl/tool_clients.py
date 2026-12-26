@@ -281,7 +281,7 @@ def resolve_tool_api_style(
     cfg = _llm_settings(llm_config)
     model = (model_name or cfg.model or "").lower()
     base_url = (cfg.base_url or "").lower()
-    if model.startswith("claude-") or "anthropic.com" in base_url:
+    if cfg.api_type == "anthropic" or (model.startswith("claude-") and not os.getenv("OPENAI_API_TYPE")):
         return "anthropic_direct"
     if "bigmodel.cn" in base_url or cfg.api_type == "bigmodel":
         return "openai_direct"
@@ -468,7 +468,7 @@ def _make_openai_stream_state(llm_config: str, model_name: Optional[str]) -> Dic
     return {
         "client": AsyncOpenAI(
             api_key=cfg.api_key,
-            base_url=cfg.base_url,
+            base_url=cfg.base_url or None,
             timeout=LLM_CALL_TIMEOUT,
         ),
         "model": model_name or cfg.model,
@@ -484,7 +484,7 @@ def _make_openai_direct_state(llm_config: str, model_name: Optional[str]) -> Dic
     return {
         "client": AsyncOpenAI(
             api_key=cfg.api_key,
-            base_url=cfg.base_url,
+            base_url=cfg.base_url or None,
             timeout=LLM_CALL_TIMEOUT,
         ),
         "model": model_name or cfg.model,

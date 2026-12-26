@@ -28,10 +28,12 @@ class LLMSettings:
 class RuntimeConfig:
     def __init__(self) -> None:
         default = self._settings_from_env()
+        embedding_base = os.getenv("OPENAI_EMBEDDING_API_BASE")
+        shared_key = default.api_key if default.api_type != "anthropic" and not embedding_base else ""
         embedding = LLMSettings(
             model=os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
-            base_url=os.environ.get("OPENAI_EMBEDDING_API_BASE", default.base_url),
-            api_key=os.environ.get("OPENAI_EMBEDDING_API_KEY", default.api_key),
+            base_url=embedding_base or ("" if default.api_type == "anthropic" else default.base_url),
+            api_key=os.getenv("OPENAI_EMBEDDING_API_KEY", shared_key),
             max_tokens=0,
             temperature=0.0,
             api_type="openai",
@@ -45,12 +47,13 @@ class RuntimeConfig:
     @staticmethod
     def _settings_from_env() -> LLMSettings:
         base_url = os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL") or ""
-        model = os.environ.get("OPENAI_MODEL") or os.environ.get("ANTHROPIC_MODEL") or "gpt-4o-mini"
+        model = os.environ.get("OPENAI_MODEL") or os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-4-6"
         is_anthropic = str(model).startswith("claude-") or "anthropic" in base_url.lower()
-        if is_anthropic:
-            api_key = os.environ.get("ANTHROPIC_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
-        else:
-            api_key = os.environ.get("OPENAI_API_KEY", "")
+        api_type = os.getenv("OPENAI_API_TYPE") or ("anthropic" if is_anthropic else "openai")
+        api_key = os.getenv("OPENAI_API_KEY", "")
+        if api_type == "anthropic" and os.getenv("ANTHROPIC_API_KEY"):
+            api_key = os.environ["ANTHROPIC_API_KEY"]
+            base_url = os.getenv("ANTHROPIC_BASE_URL", "")
         max_tokens = int(os.environ.get("OPENAI_MAX_TOKENS", "4096") or "4096")
         temperature = float(os.environ.get("OPENAI_TEMPERATURE", "0.0") or "0.0")
         return LLMSettings(
@@ -59,7 +62,7 @@ class RuntimeConfig:
             api_key=api_key,
             max_tokens=max_tokens,
             temperature=temperature,
-            api_type=os.environ.get("OPENAI_API_TYPE", "anthropic" if is_anthropic else "openai"),
+            api_type=api_type,
         )
 
 
@@ -83,6 +86,8 @@ class LLM:
         self.client = AsyncOpenAI(**kwargs)
 
     def _is_anthropic(self, model: Optional[str] = None) -> bool:
+        if os.getenv("OPENAI_API_TYPE"):
+            return self.settings.api_type == "anthropic"
         target = str(model or self.model or "")
         return (
             target.startswith("claude-")
@@ -356,7 +361,7 @@ class StrReplaceEditor:
 
 
 class SkillRetriever:
-    def generate_embedding(self, text: str) -> List[float]:
+    def generate_embedding(self, text: str, *, strict: bool = False) -> List[float]:
         try:
             from openai import OpenAI
 
@@ -369,7 +374,10 @@ class SkillRetriever:
                 response = client.embeddings.create(model=cfg.model, input=[text[:8000]])
                 return list(response.data[0].embedding)
         except Exception:
-            pass
+            if strict:
+                raise
+        if strict:
+            raise RuntimeError("An embedding API key is required for strict retrieval")
         return _hash_embedding(text)
 
 

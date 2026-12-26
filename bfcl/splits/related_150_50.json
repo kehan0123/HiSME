@@ -1,0 +1,823 @@
+{
+  "manifest_version": 1,
+  "benchmark": "bfcl_v4",
+  "selection_method": {
+    "type": "deterministic_relatedness_ranking",
+    "description": "Rank BFCL tasks by repeated tool-family / lookup-action / multi-turn workflow signals, then freeze the requested top related-task pool.",
+    "criteria": [
+      "shared tool families",
+      "repeated identifier/lookup/ordering/argument failure families",
+      "multi-turn workflow similarity"
+    ],
+    "split_seed": 42,
+    "data_source": "bfcl_eval_bundle"
+  },
+  "train_task_ids": [
+    "multi_turn_base_120",
+    "multi_turn_base_130",
+    "multi_turn_base_116",
+    "multi_turn_base_117",
+    "multi_turn_base_121",
+    "multi_turn_base_142",
+    "multi_turn_base_123",
+    "multi_turn_base_135",
+    "multi_turn_base_107",
+    "multi_turn_base_128",
+    "multi_turn_base_118",
+    "multi_turn_base_132",
+    "multi_turn_base_122",
+    "multi_turn_base_146",
+    "multi_turn_base_126",
+    "multi_turn_base_115",
+    "multi_turn_base_127",
+    "multi_turn_base_93",
+    "multi_turn_base_70",
+    "multi_turn_base_82",
+    "multi_turn_base_99",
+    "multi_turn_base_100",
+    "multi_turn_base_85",
+    "multi_turn_base_92",
+    "multi_turn_base_73",
+    "multi_turn_base_105",
+    "multi_turn_base_87",
+    "multi_turn_base_94",
+    "multi_turn_base_71",
+    "multi_turn_base_104",
+    "multi_turn_base_64",
+    "multi_turn_base_84",
+    "multi_turn_base_66",
+    "multi_turn_base_83",
+    "multi_turn_base_96",
+    "multi_turn_base_89",
+    "multi_turn_base_79",
+    "multi_turn_base_56",
+    "multi_turn_base_50",
+    "multi_turn_base_165",
+    "multi_turn_base_181",
+    "multi_turn_base_156",
+    "multi_turn_base_190",
+    "multi_turn_base_187",
+    "multi_turn_base_162",
+    "multi_turn_base_177",
+    "multi_turn_base_178",
+    "multi_turn_base_180",
+    "multi_turn_base_196",
+    "multi_turn_base_193",
+    "multi_turn_base_68",
+    "multi_turn_base_152",
+    "multi_turn_base_173",
+    "multi_turn_base_52",
+    "multi_turn_base_176",
+    "multi_turn_base_65",
+    "multi_turn_base_86",
+    "multi_turn_base_88",
+    "multi_turn_base_108",
+    "multi_turn_base_131",
+    "multi_turn_base_75",
+    "multi_turn_base_58",
+    "multi_turn_base_90",
+    "multi_turn_base_54",
+    "multi_turn_base_76",
+    "multi_turn_base_160",
+    "multi_turn_base_69",
+    "multi_turn_base_103",
+    "multi_turn_base_114",
+    "multi_turn_base_101",
+    "multi_turn_base_138",
+    "multi_turn_base_53",
+    "multi_turn_base_77",
+    "multi_turn_base_167",
+    "multi_turn_base_113",
+    "multi_turn_base_141",
+    "multi_turn_base_143",
+    "multi_turn_base_149",
+    "multi_turn_base_194",
+    "multi_turn_base_145",
+    "multi_turn_base_78",
+    "multi_turn_base_153",
+    "multi_turn_base_179",
+    "multi_turn_base_164",
+    "multi_turn_base_192",
+    "multi_turn_base_25",
+    "multi_turn_base_111",
+    "multi_turn_base_137",
+    "multi_turn_base_191",
+    "multi_turn_base_10",
+    "multi_turn_base_158",
+    "multi_turn_base_12",
+    "multi_turn_base_29",
+    "multi_turn_base_38",
+    "multi_turn_base_35",
+    "multi_turn_base_5",
+    "multi_turn_base_9",
+    "multi_turn_base_1",
+    "multi_turn_base_0",
+    "multi_turn_base_28",
+    "multi_turn_base_45",
+    "multi_turn_base_150",
+    "multi_turn_base_16",
+    "multi_turn_base_6",
+    "multi_turn_base_159",
+    "multi_turn_base_37",
+    "multi_turn_base_34",
+    "multi_turn_base_36",
+    "multi_turn_base_18",
+    "multi_turn_base_21",
+    "multi_turn_base_22",
+    "multi_turn_base_31",
+    "multi_turn_base_182",
+    "multi_turn_base_163",
+    "multi_turn_base_44",
+    "multi_turn_base_13",
+    "multi_turn_base_8",
+    "multi_turn_base_42",
+    "multi_turn_base_7",
+    "multi_turn_base_3",
+    "multi_turn_base_39",
+    "multi_turn_base_15",
+    "multi_turn_base_30",
+    "multi_turn_base_26",
+    "multi_turn_base_155",
+    "multi_turn_base_47",
+    "multi_turn_base_49",
+    "multi_turn_base_32",
+    "multi_turn_base_20",
+    "multi_turn_base_4",
+    "multi_turn_base_154",
+    "multi_turn_base_166",
+    "multi_turn_base_183",
+    "multi_turn_base_186",
+    "multi_turn_base_169",
+    "multi_turn_base_199",
+    "multi_turn_base_11",
+    "multi_turn_base_184",
+    "multi_turn_base_170",
+    "multi_turn_base_171",
+    "multi_turn_base_185",
+    "multi_turn_base_174",
+    "multi_turn_base_188",
+    "multi_turn_base_197",
+    "multi_turn_base_168",
+    "multi_turn_base_110",
+    "multi_turn_base_172",
+    "multi_turn_base_175",
+    "multi_turn_base_72",
+    "multi_turn_base_102"
+  ],
+  "test_task_ids": [
+    "multi_turn_base_51",
+    "multi_turn_base_195",
+    "multi_turn_base_119",
+    "multi_turn_base_148",
+    "multi_turn_base_151",
+    "multi_turn_base_62",
+    "multi_turn_base_140",
+    "multi_turn_base_67",
+    "multi_turn_base_97",
+    "multi_turn_base_189",
+    "multi_turn_base_198",
+    "multi_turn_base_129",
+    "multi_turn_base_95",
+    "multi_turn_base_61",
+    "multi_turn_base_125",
+    "multi_turn_base_63",
+    "multi_turn_base_106",
+    "multi_turn_base_33",
+    "multi_turn_base_133",
+    "multi_turn_base_91",
+    "multi_turn_base_19",
+    "multi_turn_base_40",
+    "multi_turn_base_43",
+    "multi_turn_base_46",
+    "multi_turn_base_14",
+    "multi_turn_base_41",
+    "multi_turn_base_17",
+    "multi_turn_base_112",
+    "multi_turn_base_136",
+    "multi_turn_base_124",
+    "multi_turn_base_80",
+    "multi_turn_base_98",
+    "multi_turn_base_59",
+    "multi_turn_base_134",
+    "multi_turn_base_81",
+    "multi_turn_base_48",
+    "multi_turn_base_74",
+    "multi_turn_base_24",
+    "multi_turn_base_144",
+    "multi_turn_base_2",
+    "multi_turn_base_57",
+    "multi_turn_base_27",
+    "multi_turn_base_23",
+    "multi_turn_base_109",
+    "multi_turn_base_55",
+    "multi_turn_base_60",
+    "multi_turn_base_139",
+    "multi_turn_base_147",
+    "multi_turn_base_161",
+    "multi_turn_base_157"
+  ],
+  "train_tasks": [
+    {
+      "task_id": "multi_turn_base_120"
+    },
+    {
+      "task_id": "multi_turn_base_130"
+    },
+    {
+      "task_id": "multi_turn_base_116"
+    },
+    {
+      "task_id": "multi_turn_base_117"
+    },
+    {
+      "task_id": "multi_turn_base_121"
+    },
+    {
+      "task_id": "multi_turn_base_142"
+    },
+    {
+      "task_id": "multi_turn_base_123"
+    },
+    {
+      "task_id": "multi_turn_base_135"
+    },
+    {
+      "task_id": "multi_turn_base_107"
+    },
+    {
+      "task_id": "multi_turn_base_128"
+    },
+    {
+      "task_id": "multi_turn_base_118"
+    },
+    {
+      "task_id": "multi_turn_base_132"
+    },
+    {
+      "task_id": "multi_turn_base_122"
+    },
+    {
+      "task_id": "multi_turn_base_146"
+    },
+    {
+      "task_id": "multi_turn_base_126"
+    },
+    {
+      "task_id": "multi_turn_base_115"
+    },
+    {
+      "task_id": "multi_turn_base_127"
+    },
+    {
+      "task_id": "multi_turn_base_93"
+    },
+    {
+      "task_id": "multi_turn_base_70"
+    },
+    {
+      "task_id": "multi_turn_base_82"
+    },
+    {
+      "task_id": "multi_turn_base_99"
+    },
+    {
+      "task_id": "multi_turn_base_100"
+    },
+    {
+      "task_id": "multi_turn_base_85"
+    },
+    {
+      "task_id": "multi_turn_base_92"
+    },
+    {
+      "task_id": "multi_turn_base_73"
+    },
+    {
+      "task_id": "multi_turn_base_105"
+    },
+    {
+      "task_id": "multi_turn_base_87"
+    },
+    {
+      "task_id": "multi_turn_base_94"
+    },
+    {
+      "task_id": "multi_turn_base_71"
+    },
+    {
+      "task_id": "multi_turn_base_104"
+    },
+    {
+      "task_id": "multi_turn_base_64"
+    },
+    {
+      "task_id": "multi_turn_base_84"
+    },
+    {
+      "task_id": "multi_turn_base_66"
+    },
+    {
+      "task_id": "multi_turn_base_83"
+    },
+    {
+      "task_id": "multi_turn_base_96"
+    },
+    {
+      "task_id": "multi_turn_base_89"
+    },
+    {
+      "task_id": "multi_turn_base_79"
+    },
+    {
+      "task_id": "multi_turn_base_56"
+    },
+    {
+      "task_id": "multi_turn_base_50"
+    },
+    {
+      "task_id": "multi_turn_base_165"
+    },
+    {
+      "task_id": "multi_turn_base_181"
+    },
+    {
+      "task_id": "multi_turn_base_156"
+    },
+    {
+      "task_id": "multi_turn_base_190"
+    },
+    {
+      "task_id": "multi_turn_base_187"
+    },
+    {
+      "task_id": "multi_turn_base_162"
+    },
+    {
+      "task_id": "multi_turn_base_177"
+    },
+    {
+      "task_id": "multi_turn_base_178"
+    },
+    {
+      "task_id": "multi_turn_base_180"
+    },
+    {
+      "task_id": "multi_turn_base_196"
+    },
+    {
+      "task_id": "multi_turn_base_193"
+    },
+    {
+      "task_id": "multi_turn_base_68"
+    },
+    {
+      "task_id": "multi_turn_base_152"
+    },
+    {
+      "task_id": "multi_turn_base_173"
+    },
+    {
+      "task_id": "multi_turn_base_52"
+    },
+    {
+      "task_id": "multi_turn_base_176"
+    },
+    {
+      "task_id": "multi_turn_base_65"
+    },
+    {
+      "task_id": "multi_turn_base_86"
+    },
+    {
+      "task_id": "multi_turn_base_88"
+    },
+    {
+      "task_id": "multi_turn_base_108"
+    },
+    {
+      "task_id": "multi_turn_base_131"
+    },
+    {
+      "task_id": "multi_turn_base_75"
+    },
+    {
+      "task_id": "multi_turn_base_58"
+    },
+    {
+      "task_id": "multi_turn_base_90"
+    },
+    {
+      "task_id": "multi_turn_base_54"
+    },
+    {
+      "task_id": "multi_turn_base_76"
+    },
+    {
+      "task_id": "multi_turn_base_160"
+    },
+    {
+      "task_id": "multi_turn_base_69"
+    },
+    {
+      "task_id": "multi_turn_base_103"
+    },
+    {
+      "task_id": "multi_turn_base_114"
+    },
+    {
+      "task_id": "multi_turn_base_101"
+    },
+    {
+      "task_id": "multi_turn_base_138"
+    },
+    {
+      "task_id": "multi_turn_base_53"
+    },
+    {
+      "task_id": "multi_turn_base_77"
+    },
+    {
+      "task_id": "multi_turn_base_167"
+    },
+    {
+      "task_id": "multi_turn_base_113"
+    },
+    {
+      "task_id": "multi_turn_base_141"
+    },
+    {
+      "task_id": "multi_turn_base_143"
+    },
+    {
+      "task_id": "multi_turn_base_149"
+    },
+    {
+      "task_id": "multi_turn_base_194"
+    },
+    {
+      "task_id": "multi_turn_base_145"
+    },
+    {
+      "task_id": "multi_turn_base_78"
+    },
+    {
+      "task_id": "multi_turn_base_153"
+    },
+    {
+      "task_id": "multi_turn_base_179"
+    },
+    {
+      "task_id": "multi_turn_base_164"
+    },
+    {
+      "task_id": "multi_turn_base_192"
+    },
+    {
+      "task_id": "multi_turn_base_25"
+    },
+    {
+      "task_id": "multi_turn_base_111"
+    },
+    {
+      "task_id": "multi_turn_base_137"
+    },
+    {
+      "task_id": "multi_turn_base_191"
+    },
+    {
+      "task_id": "multi_turn_base_10"
+    },
+    {
+      "task_id": "multi_turn_base_158"
+    },
+    {
+      "task_id": "multi_turn_base_12"
+    },
+    {
+      "task_id": "multi_turn_base_29"
+    },
+    {
+      "task_id": "multi_turn_base_38"
+    },
+    {
+      "task_id": "multi_turn_base_35"
+    },
+    {
+      "task_id": "multi_turn_base_5"
+    },
+    {
+      "task_id": "multi_turn_base_9"
+    },
+    {
+      "task_id": "multi_turn_base_1"
+    },
+    {
+      "task_id": "multi_turn_base_0"
+    },
+    {
+      "task_id": "multi_turn_base_28"
+    },
+    {
+      "task_id": "multi_turn_base_45"
+    },
+    {
+      "task_id": "multi_turn_base_150"
+    },
+    {
+      "task_id": "multi_turn_base_16"
+    },
+    {
+      "task_id": "multi_turn_base_6"
+    },
+    {
+      "task_id": "multi_turn_base_159"
+    },
+    {
+      "task_id": "multi_turn_base_37"
+    },
+    {
+      "task_id": "multi_turn_base_34"
+    },
+    {
+      "task_id": "multi_turn_base_36"
+    },
+    {
+      "task_id": "multi_turn_base_18"
+    },
+    {
+      "task_id": "multi_turn_base_21"
+    },
+    {
+      "task_id": "multi_turn_base_22"
+    },
+    {
+      "task_id": "multi_turn_base_31"
+    },
+    {
+      "task_id": "multi_turn_base_182"
+    },
+    {
+      "task_id": "multi_turn_base_163"
+    },
+    {
+      "task_id": "multi_turn_base_44"
+    },
+    {
+      "task_id": "multi_turn_base_13"
+    },
+    {
+      "task_id": "multi_turn_base_8"
+    },
+    {
+      "task_id": "multi_turn_base_42"
+    },
+    {
+      "task_id": "multi_turn_base_7"
+    },
+    {
+      "task_id": "multi_turn_base_3"
+    },
+    {
+      "task_id": "multi_turn_base_39"
+    },
+    {
+      "task_id": "multi_turn_base_15"
+    },
+    {
+      "task_id": "multi_turn_base_30"
+    },
+    {
+      "task_id": "multi_turn_base_26"
+    },
+    {
+      "task_id": "multi_turn_base_155"
+    },
+    {
+      "task_id": "multi_turn_base_47"
+    },
+    {
+      "task_id": "multi_turn_base_49"
+    },
+    {
+      "task_id": "multi_turn_base_32"
+    },
+    {
+      "task_id": "multi_turn_base_20"
+    },
+    {
+      "task_id": "multi_turn_base_4"
+    },
+    {
+      "task_id": "multi_turn_base_154"
+    },
+    {
+      "task_id": "multi_turn_base_166"
+    },
+    {
+      "task_id": "multi_turn_base_183"
+    },
+    {
+      "task_id": "multi_turn_base_186"
+    },
+    {
+      "task_id": "multi_turn_base_169"
+    },
+    {
+      "task_id": "multi_turn_base_199"
+    },
+    {
+      "task_id": "multi_turn_base_11"
+    },
+    {
+      "task_id": "multi_turn_base_184"
+    },
+    {
+      "task_id": "multi_turn_base_170"
+    },
+    {
+      "task_id": "multi_turn_base_171"
+    },
+    {
+      "task_id": "multi_turn_base_185"
+    },
+    {
+      "task_id": "multi_turn_base_174"
+    },
+    {
+      "task_id": "multi_turn_base_188"
+    },
+    {
+      "task_id": "multi_turn_base_197"
+    },
+    {
+      "task_id": "multi_turn_base_168"
+    },
+    {
+      "task_id": "multi_turn_base_110"
+    },
+    {
+      "task_id": "multi_turn_base_172"
+    },
+    {
+      "task_id": "multi_turn_base_175"
+    },
+    {
+      "task_id": "multi_turn_base_72"
+    },
+    {
+      "task_id": "multi_turn_base_102"
+    }
+  ],
+  "test_tasks": [
+    {
+      "task_id": "multi_turn_base_51"
+    },
+    {
+      "task_id": "multi_turn_base_195"
+    },
+    {
+      "task_id": "multi_turn_base_119"
+    },
+    {
+      "task_id": "multi_turn_base_148"
+    },
+    {
+      "task_id": "multi_turn_base_151"
+    },
+    {
+      "task_id": "multi_turn_base_62"
+    },
+    {
+      "task_id": "multi_turn_base_140"
+    },
+    {
+      "task_id": "multi_turn_base_67"
+    },
+    {
+      "task_id": "multi_turn_base_97"
+    },
+    {
+      "task_id": "multi_turn_base_189"
+    },
+    {
+      "task_id": "multi_turn_base_198"
+    },
+    {
+      "task_id": "multi_turn_base_129"
+    },
+    {
+      "task_id": "multi_turn_base_95"
+    },
+    {
+      "task_id": "multi_turn_base_61"
+    },
+    {
+      "task_id": "multi_turn_base_125"
+    },
+    {
+      "task_id": "multi_turn_base_63"
+    },
+    {
+      "task_id": "multi_turn_base_106"
+    },
+    {
+      "task_id": "multi_turn_base_33"
+    },
+    {
+      "task_id": "multi_turn_base_133"
+    },
+    {
+      "task_id": "multi_turn_base_91"
+    },
+    {
+      "task_id": "multi_turn_base_19"
+    },
+    {
+      "task_id": "multi_turn_base_40"
+    },
+    {
+      "task_id": "multi_turn_base_43"
+    },
+    {
+      "task_id": "multi_turn_base_46"
+    },
+    {
+      "task_id": "multi_turn_base_14"
+    },
+    {
+      "task_id": "multi_turn_base_41"
+    },
+    {
+      "task_id": "multi_turn_base_17"
+    },
+    {
+      "task_id": "multi_turn_base_112"
+    },
+    {
+      "task_id": "multi_turn_base_136"
+    },
+    {
+      "task_id": "multi_turn_base_124"
+    },
+    {
+      "task_id": "multi_turn_base_80"
+    },
+    {
+      "task_id": "multi_turn_base_98"
+    },
+    {
+      "task_id": "multi_turn_base_59"
+    },
+    {
+      "task_id": "multi_turn_base_134"
+    },
+    {
+      "task_id": "multi_turn_base_81"
+    },
+    {
+      "task_id": "multi_turn_base_48"
+    },
+    {
+      "task_id": "multi_turn_base_74"
+    },
+    {
+      "task_id": "multi_turn_base_24"
+    },
+    {
+      "task_id": "multi_turn_base_144"
+    },
+    {
+      "task_id": "multi_turn_base_2"
+    },
+    {
+      "task_id": "multi_turn_base_57"
+    },
+    {
+      "task_id": "multi_turn_base_27"
+    },
+    {
+      "task_id": "multi_turn_base_23"
+    },
+    {
+      "task_id": "multi_turn_base_109"
+    },
+    {
+      "task_id": "multi_turn_base_55"
+    },
+    {
+      "task_id": "multi_turn_base_60"
+    },
+    {
+      "task_id": "multi_turn_base_139"
+    },
+    {
+      "task_id": "multi_turn_base_147"
+    },
+    {
+      "task_id": "multi_turn_base_161"
+    },
+    {
+      "task_id": "multi_turn_base_157"
+    }
+  ]
+}

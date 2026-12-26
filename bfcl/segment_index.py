@@ -161,7 +161,7 @@ class SegmentVectorIndex:
 
     def _embed_text(self, text: str) -> Optional[List[float]]:
         try:
-            return self._get_retriever().generate_embedding(text)
+            return self._get_retriever().generate_embedding(text, strict=self.strict_embeddings)
         except Exception as exc:
             self._embedding_failures.append({"error": type(exc).__name__, "message": str(exc)})
             return None
